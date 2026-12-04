@@ -40,7 +40,7 @@ Only the lines that apply; "Contracts" always.
 
 ## Tasks
 
-Ordered, each mapped to requirements and naming its files, grouped into sessions: one `/implement` run each, checked by a person before the next (`docs/specs/README.md`, "Sessions").
+Ordered, each mapped to requirements and naming its files, grouped into sessions: one `/vel-implement` run each, checked by a person before the next (`docs/specs/README.md`, "Sessions").
 
 ### S1: <what works after it>
 

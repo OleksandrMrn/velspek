@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { check } from '../template/docs/specs/_tools/check.mjs';
@@ -12,15 +13,29 @@ const KIT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATE = join(KIT, 'template');
 const VERSION = JSON.parse(readFileSync(join(KIT, 'package.json'), 'utf8')).version;
 const MANIFEST = '.velspek.json';
-const TOOLS = ['claude', 'codex'];
 const SETTINGS = '.claude/settings.json';
+// The files next to SKILL.md in every copy of a skill. Agents read each other's folders whichever agents were chosen, so every copy carries what
+// each agent needs to keep a skill to explicit invocation: Codex ignores `disable-model-invocation` and takes it from its policy file.
+const SKILL_FILES = { 'agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false\n' };
+// The agents the kit installs its skills for; a new agent is one entry here. `skills` is the folder the agent reads them from, and agents may share one;
+// `call` is how a person invokes a skill, `detect` the paths that show a project uses the agent,
+// `settings` says that the permission rules in .claude/settings.json are its own, and `next` is a step for the person after `init`.
+const ADAPTERS = {
+  claude: { label: 'Claude Code', skills: '.claude/skills', call: '/', detect: ['.claude', 'CLAUDE.md'], settings: true, next: `For each protected branch other than main, mirror the deny rules in ${SETTINGS}.` },
+  codex: { label: 'Codex', skills: '.agents/skills', call: '$', detect: ['.codex'] },
+  cursor: { label: 'Cursor', skills: '.agents/skills', call: '/', detect: ['.cursor', '.cursorrules'] },
+  opencode: { label: 'OpenCode', skills: '.agents/skills', call: '@', detect: ['.opencode', 'opencode.json', 'opencode.jsonc'] },
+  copilot: { label: 'GitHub Copilot in VS Code', skills: '.github/skills', call: '/', detect: ['.github/copilot-instructions.md', '.github/skills', '.github/prompts', '.github/agents'] },
+};
+const TOOLS = Object.keys(ADAPTERS);
+// The agents marked in the question of `init` in a project that shows none, and what `install` takes when it is given none.
+const DEFAULT_TOOLS = ['claude', 'codex'];
 // Sections 0–8 of AGENTS.md live between the two markers; everything outside them belongs to the project.
 const START = /<!-- velspek:start[^>]*-->/;
 const END = /<!-- velspek:end -->/;
 const BLOCK = new RegExp(`${START.source}[\\s\\S]*${END.source}`);
 const BLOCK_AND_GAP = new RegExp(`${BLOCK.source}(\\r?\\n)*`);
 const SECTION_9 = /^## 9\. Project-specific[ \t]*\r?$/gm;
-const CODEX_POLICY = 'policy:\n  allow_implicit_invocation: false\n';
 const USAGE = `velspek ${VERSION}: a spec-driven development kit for AI coding agents
 
 Usage: npx velspek <command> [directory] [options]
@@ -31,7 +46,9 @@ Usage: npx velspek <command> [directory] [options]
 
   --dry-run            show what would change, write nothing
   --force              overwrite or remove kit files that were changed locally
-  --only <tool>        init, update: install the skills of one tool, claude or codex`;
+  --tools <list>       init, update: the agents to install the skills for, of ${TOOLS.join(', ')}, or all;
+                       without it init asks in a terminal and stops without one,
+                       and update keeps the agents installed`;
 
 // A checkout may turn line endings into CRLF. Text is compared and hashed with LF, and written with the endings its file has.
 const lf = (text) => text.replace(/\r\n/g, '\n');
@@ -47,18 +64,55 @@ function walk(dir, prefix = '') {
   });
 }
 
-// The files the kit owns in a repository, by path. The Codex copy of a skill is the Claude copy without the two Claude-only keys.
+// The files the kit owns in a repository, by path: one copy of each skill in the folder of each chosen agent, the same in every folder,
+// so agents that share a folder share the copy.
 function payload(tools) {
   const files = new Map(walk(join(TEMPLATE, 'docs')).sort().map((path) => [`docs/${path}`, template(`docs/${path}`)]));
+  const folders = [...new Set(tools.map((tool) => ADAPTERS[tool].skills))];
   for (const name of walk(join(TEMPLATE, 'skills')).sort().map((path) => dirname(path))) {
-    const skill = template(`skills/${name}/SKILL.md`);
-    if (tools.includes('claude')) files.set(`.claude/skills/${name}/SKILL.md`, skill);
-    if (tools.includes('codex')) {
-      files.set(`.agents/skills/${name}/SKILL.md`, skill.replace(/^(argument-hint|disable-model-invocation):.*\n/gm, ''));
-      files.set(`.agents/skills/${name}/agents/openai.yaml`, CODEX_POLICY);
-    }
+    const copy = { 'SKILL.md': template(`skills/${name}/SKILL.md`), ...SKILL_FILES };
+    for (const folder of folders) for (const [path, text] of Object.entries(copy)) files.set(`${folder}/${name}/${path}`, text);
   }
   return files;
+}
+
+// The agents named in a list such as "claude,opencode", "1 3" (their numbers in the question of `init`) or "all", in the order of ADAPTERS.
+export function parseTools(list) {
+  const named = list.split(/[\s,]+/).filter(Boolean).flatMap((word) => (word === 'all' ? TOOLS : [TOOLS[Number(word) - 1] ?? word]));
+  const unknown = named.filter((name) => !TOOLS.includes(name));
+  if (unknown.length || !named.length) throw new Error(`${unknown.length ? `unknown agent ${unknown.join(', ')}` : 'no agent named'}: choose from ${TOOLS.join(', ')}, or all`);
+  return TOOLS.filter((tool) => named.includes(tool));
+}
+
+// The agents a project shows signs of, or the default pair when it shows none.
+export function detectTools(root) {
+  const found = TOOLS.filter((tool) => ADAPTERS[tool].detect.some((path) => existsSync(join(root, path))));
+  return found.length ? found : DEFAULT_TOOLS;
+}
+
+// The agents to choose from, one per line, as the question of `init` and the error without a terminal list them.
+const agentRows = (marked = []) => {
+  const width = Math.max(...TOOLS.map((tool) => ADAPTERS[tool].label.length));
+  return TOOLS.map((tool, index) => `  ${index + 1}. [${marked.includes(tool) ? 'x' : ' '}] ${ADAPTERS[tool].label.padEnd(width)}  ${ADAPTERS[tool].skills}`).join('\n');
+};
+
+// Asks which agents to install the skills for, with `marked` as the answer to an empty line, until the answer names agents.
+export async function askTools(marked, input = process.stdin, output = process.stdout) {
+  const question = 'Numbers or names separated by commas, "all", or Enter for the marked ones: ';
+  output.write(`Which agents should the kit install its skills for?\n\n${agentRows(marked)}\n\n${question}`);
+  const lines = createInterface({ input });
+  try {
+    for await (const line of lines) {
+      try {
+        return parseTools(line.trim() || marked.join(','));
+      } catch (error) {
+        output.write(`${error.message}\n${question}`);
+      }
+    }
+  } finally {
+    lines.close();
+  }
+  throw new Error('no answer to the question: nothing was installed; "--tools <list>" names the agents without asking');
 }
 
 // The record of an earlier install, or null. It names the files a run may overwrite or remove, so one that is not what `install` writes stops the run.
@@ -75,7 +129,7 @@ function readManifest(root) {
     throw damaged('not valid JSON');
   }
   if (!isObject(manifest) || !isObject(manifest.files) || !isObject(manifest.settings)) throw damaged('not the record of an install');
-  if (!Array.isArray(manifest.tools) || manifest.tools.some((tool) => !TOOLS.includes(tool))) throw damaged(`tools are not of ${TOOLS.join(', ')}`);
+  if (!Array.isArray(manifest.tools) || manifest.tools.some((tool) => !TOOLS.includes(tool))) throw damaged(`tools are not of ${TOOLS.join(', ')}; a newer velspek may have written it`);
   if (!isRules(manifest.settings.allow) || !isRules(manifest.settings.deny)) throw damaged('settings do not list the allow and deny rules');
   for (const [path, installed] of Object.entries(manifest.files)) {
     const inside = relative(root, resolve(root, path));
@@ -163,8 +217,10 @@ function syncAgents(root, out) {
 // Adds the kit's permission rules to the settings and returns the ones it added, so that only those are removed later.
 // With `wanted` false it removes the rules added earlier, and leaves alone a file it added nothing to.
 function syncSettings(root, out, added = { allow: [], deny: [] }, wanted = true) {
+  // Without Claude Code a file the kit added nothing to is not read: it may be anything, or unreadable.
+  if (!wanted && added.allow.length + added.deny.length === 0) return { allow: [], deny: [] };
   const text = readText(join(root, SETTINGS));
-  if (!wanted && (text === null || added.allow.length + added.deny.length === 0)) return { allow: [], deny: [] };
+  if (!wanted && text === null) return { allow: [], deny: [] };
   const kit = wanted ? JSON.parse(template('claude/settings.json')).permissions : { allow: [], deny: [] };
   let settings;
   try {
@@ -207,13 +263,36 @@ function syncGitignore(root, out) {
   if (missing.length) out.write('.gitignore', `${withEndingsOf(current, `${missing.join('\n')}\n`)}${current}`, 'updated');
 }
 
+// Removes the recorded kit files of `recorded`, as [path, checksum]; one changed locally stays, with `why` in the report. So do the files next to
+// a SKILL.md that stays: without the policy of Codex next to it, a skill would become one that Codex runs on its own.
+function removeRecorded(root, out, recorded, force, why) {
+  const current = new Map(recorded.map(([path]) => [path, readText(join(root, path))]));
+  const changed = ([path, installed]) => current.get(path) !== null && !force && sha(current.get(path)) !== installed;
+  const staying = recorded.filter((entry) => entry[0].endsWith('/SKILL.md') && changed(entry)).map(([path]) => dirname(path));
+  for (const entry of recorded) {
+    const [path] = entry;
+    const skill = staying.find((dir) => path.startsWith(`${dir}/`) && path !== `${dir}/SKILL.md`);
+    if (current.get(path) === null) continue;
+    if (changed(entry)) out.note('kept', `${path} (${why})`);
+    else if (skill) out.note('kept', `${path} (next to ${skill}/SKILL.md, which stays)`);
+    else out.remove(path);
+  }
+}
+
 // `init` and `update`: writes the kit's files, keeps the ones changed locally, and records what it installed.
-export function install(root, { dryRun = false, force = false, only } = {}) {
+export function install(root, { dryRun = false, force = false, tools: chosen } = {}) {
   const old = readManifest(root);
-  const tools = only ? [only] : old?.tools ?? TOOLS;
+  const tools = chosen ?? old?.tools ?? DEFAULT_TOOLS;
   const out = output(root, dryRun);
   const manifest = { version: VERSION, tools, files: {}, settings: { allow: [], deny: [] } };
   const files = payload(tools);
+  // A SKILL.md of the same name that the kit did not write is the project's own skill: it stays, and nothing goes next to it,
+  // since a file such as the policy of Codex would change how an agent runs it.
+  for (const path of [...files.keys()].filter((path) => path.endsWith('/SKILL.md'))) {
+    const current = readText(join(root, path));
+    if (current === null || force || lf(current) === files.get(path) || old?.files[path] !== undefined) continue;
+    for (const other of [...files.keys()]) if (other.startsWith(`${dirname(path)}/`) && other !== path) files.delete(other);
+  }
   for (const [path, text] of files) {
     const current = readText(join(root, path));
     const installed = old?.files[path];
@@ -223,18 +302,13 @@ export function install(root, { dryRun = false, force = false, only } = {}) {
       out.write(path, text, current === null ? 'added' : 'updated');
       manifest.files[path] = sha(text);
     } else {
-      out.note('kept', `${path} (changed locally; --force overwrites it)`);
+      out.note('kept', `${path} (${installed ? 'changed locally' : 'not written by the kit'}; --force overwrites it)`);
       if (installed) manifest.files[path] = installed;
     }
   }
-  for (const [path, installed] of Object.entries(old?.files ?? {})) {
-    const current = files.has(path) ? null : readText(join(root, path));
-    if (current === null) continue;
-    if (force || sha(current) === installed) out.remove(path);
-    else out.note('kept', `${path} (no longer in the kit, changed locally)`);
-  }
+  removeRecorded(root, out, Object.entries(old?.files ?? {}).filter(([path]) => !files.has(path)), force, 'no longer in the kit, changed locally');
   syncAgents(root, out);
-  manifest.settings = syncSettings(root, out, old?.settings, tools.includes('claude'));
+  manifest.settings = syncSettings(root, out, old?.settings, tools.some((tool) => ADAPTERS[tool].settings));
   syncGitignore(root, out);
   const next = `${JSON.stringify(manifest, null, 2)}\n`;
   const recorded = readText(join(root, MANIFEST));
@@ -244,16 +318,12 @@ export function install(root, { dryRun = false, force = false, only } = {}) {
 }
 
 // Removes what `install` recorded; the project's own files, section 9 of AGENTS.md and .gitignore stay.
+// An AGENTS.md left with nothing but the empty section 9 of the kit goes as a whole.
 export function uninstall(root, { dryRun = false, force = false } = {}) {
   const old = readManifest(root);
   if (!old) throw new Error(`no ${MANIFEST} in ${root}: the kit is not installed there`);
   const out = output(root, dryRun);
-  for (const [path, installed] of Object.entries(old.files)) {
-    const current = readText(join(root, path));
-    if (current === null) continue;
-    if (force || sha(current) === installed) out.remove(path);
-    else out.note('kept', `${path} (changed locally; --force removes it)`);
-  }
+  removeRecorded(root, out, Object.entries(old.files), force, 'changed locally; --force removes it');
   const agents = readText(join(root, 'AGENTS.md'));
   if (agents !== null && findBlock(agents) !== null) {
     const rest = agents.replace(BLOCK_AND_GAP, '');
@@ -266,35 +336,51 @@ export function uninstall(root, { dryRun = false, force = false } = {}) {
   return out.report;
 }
 
-function main(argv) {
+async function main(argv) {
   const options = { dryRun: false, force: false };
   const words = [];
+  let list;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--help' || arg === '-h') return console.log(USAGE);
     if (arg === '--version') return console.log(VERSION);
     if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--force') options.force = true;
-    else if (arg === '--only') options.only = argv[(index += 1)];
+    // --only is the name the option had while it took one tool.
+    else if (arg === '--tools' || arg === '--only') list = argv[(index += 1)] ?? '';
     else if (arg.startsWith('-')) throw new Error(`unknown option ${arg}`);
     else words.push(arg);
   }
   const [command, directory = '.'] = words;
   const root = resolve(directory);
   if (!['init', 'update', 'uninstall'].includes(command) || words.length > 2) throw new Error(`expected one command: init, update or uninstall\n\n${USAGE}`);
-  if ('only' in options && !TOOLS.includes(options.only)) throw new Error('--only takes claude or codex');
-  if ('only' in options && command === 'uninstall') throw new Error('uninstall removes the whole kit and takes no --only; to drop one tool, run "npx velspek update --only <the tool to keep>"');
+  if (list !== undefined && command === 'uninstall') throw new Error('uninstall removes the whole kit and takes no --tools; to drop an agent, run "npx velspek update --tools <the agents to keep>"');
+  if (list !== undefined) options.tools = parseTools(list);
   if (!existsSync(root)) throw new Error(`no directory ${root}`);
   if (command === 'update' && !readManifest(root)) throw new Error(`no ${MANIFEST} in ${root}: run "npx velspek init" first`);
+  // A first install needs a person's choice of agents: asked in a terminal, named with --tools without one. A repeated init keeps the recorded ones.
+  if (command === 'init' && !options.tools && process.stdin.isTTY && process.stdout.isTTY) {
+    options.tools = await askTools(readManifest(root)?.tools ?? detectTools(root));
+    console.log();
+  } else if (command === 'init' && !options.tools && !readManifest(root)) {
+    const marked = detectTools(root);
+    throw new Error(`init asks which agents to install the skills for, and there is no terminal to ask in; nothing was installed.\nName them with --tools, by name or number, or all:\n\n${agentRows(marked)}\n\n  npx velspek init --tools ${marked.join(',')}${marked === DEFAULT_TOOLS ? '' : '   (the agents marked: this project shows signs of them)'}`);
+  }
   const report = command === 'uninstall' ? uninstall(root, options) : install(root, options);
   for (const line of report) console.log(line);
   const done = { init: 'installed', update: 'updated', uninstall: 'removed' }[command];
   console.log(report.length ? `\nvelspek ${VERSION}: ${options.dryRun ? 'dry run, nothing written' : done}` : `velspek ${VERSION}: already up to date`);
   if (command !== 'init' || options.dryRun) return;
   if (report.length) {
+    const manifest = readManifest(root);
+    const adapters = manifest.tools.map((tool) => ADAPTERS[tool]);
+    // A vel-spec of the project's own that the kit kept is not the kit's skill: the step names only the agents that have the kit's.
+    const spec = adapters.filter(({ skills }) => manifest.files[`${skills}/vel-spec/SKILL.md`]);
+    const calls = [...new Set(spec.map(({ call }) => call))].map((call) => `${call}vel-spec <TICKET> in ${spec.filter((adapter) => adapter.call === call).map(({ label }) => label).join(', ')}`);
     const steps = ['Fill section 9 of AGENTS.md: chat language, stack, commands, ticket key, branches.'];
-    if (readManifest(root).tools.includes('claude')) steps.push('For each protected branch other than main, mirror the deny rules in .claude/settings.json.');
+    steps.push(...adapters.flatMap(({ next }) => next ?? []));
     steps.push('Open a new agent session and check that AGENTS.md is loaded (docs/specs/README.md, "Tooling").');
+    if (calls.length) steps.push(`Write the first spec: ${calls.join('; ')}.`);
     console.log(`\nNext:\n${steps.map((step, index) => `  ${index + 1}. ${step}`).join('\n')}`);
   }
   const problems = check(root);
@@ -305,10 +391,8 @@ function main(argv) {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main(process.argv.slice(2));
-  } catch (error) {
+  main(process.argv.slice(2)).catch((error) => {
     console.error(`velspek: ${error.message}`);
     process.exit(1);
-  }
+  });
 }

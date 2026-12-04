@@ -1,5 +1,5 @@
 ---
-name: investigate
+name: vel-investigate
 description: Investigate an idea that has no ticket yet. Research what needs no decision, interview the user in rounds, record decisions, findings and assumptions in docs/investigations, and write the roadmap from which tickets are cut. Use only when invoked explicitly.
 argument-hint: "<slug> [the idea in one sentence]"
 disable-model-invocation: true

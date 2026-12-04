@@ -1,5 +1,5 @@
 ---
-name: spec
+name: vel-spec
 description: Create or update the spec for a ticket in docs/specs, what and why together with how, following docs/specs/README.md. Use only when invoked explicitly.
 argument-hint: "<TICKET> [short title]"
 disable-model-invocation: true
