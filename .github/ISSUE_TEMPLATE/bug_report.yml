@@ -1,0 +1,32 @@
+name: Bug report
+description: The installer, the check script, a skill or a rule does not do what the docs say.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: velspek version
+      description: The `version` in `.velspek.json`.
+      placeholder: 0.3.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Node and OS
+      placeholder: Node 22, macOS 15
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and its version
+      description: Leave it empty for a problem of the installer or the check script.
+      placeholder: OpenCode 2.0.23
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened
+      description: The command or skill you ran, its output or what the agent did, and what you expected instead. Remove anything private.
+    validations:
+      required: true
