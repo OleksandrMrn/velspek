@@ -138,6 +138,10 @@ A rule has one home: `template/AGENTS.md` for the rules, the two READMEs under `
 
 Issues and pull requests are welcome: [CONTRIBUTING](.github/CONTRIBUTING.md). A security problem goes through the [security policy](.github/SECURITY.md), not a public issue.
 
+## Roadmap
+
+Next: long-term project memory for agents, in design.
+
 ## Author and license
 
 Made by OleksandrMrn. Released under the MIT License, see [LICENSE](LICENSE).
