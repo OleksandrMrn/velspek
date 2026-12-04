@@ -1,5 +1,5 @@
 ---
-name: implement
+name: vel-implement
 description: Implement an approved spec from docs/specs one session at a time, with scoped verification and self-review. Use only when invoked explicitly.
 argument-hint: "<TICKET> [S<n> | T<n>] [what to fix]"
 disable-model-invocation: true

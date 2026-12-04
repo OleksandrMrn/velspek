@@ -6,3 +6,4 @@ node_modules/
 !.env.example
 .claude/settings.local.json
 CLAUDE.local.md
+RELEASING.md
