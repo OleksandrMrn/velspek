@@ -11,8 +11,10 @@ import { check } from '../template/docs/specs/_tools/check.mjs';
 
 const KIT = resolve(dirname(fileURLToPath(import.meta.url)), '../template');
 const SPEC = 'docs/specs/ABC-123-limit_login_attempts.md';
-const EXAMPLE = readFileSync(join(KIT, 'docs/specs/_example/ABC-123-limit_login_attempts.md'), 'utf8');
-const INVESTIGATION = readFileSync(join(KIT, 'docs/investigations/_template/investigation.md'), 'utf8');
+// The fixtures with LF line endings, as check.mjs reads them, whatever a checkout made of them.
+const fixture = (path) => readFileSync(join(KIT, path), 'utf8').replace(/\r\n/g, '\n');
+const EXAMPLE = fixture('docs/specs/_example/ABC-123-limit_login_attempts.md');
+const INVESTIGATION = fixture('docs/investigations/_template/investigation.md');
 
 // The problems of a copy of the kit's docs with `files` added.
 function problems(files) {
