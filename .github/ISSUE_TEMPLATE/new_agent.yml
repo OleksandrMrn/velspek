@@ -1,0 +1,45 @@
+name: Support for an agent
+description: Ask velspek to install its skills for another AI coding agent.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: An agent is one entry in the `ADAPTERS` table of `bin/velspek.mjs`. These are the facts the entry needs.
+  - type: input
+    id: agent
+    attributes:
+      label: Agent
+      placeholder: Name and the version you use
+    validations:
+      required: true
+  - type: input
+    id: folder
+    attributes:
+      label: Folder it reads project skills from
+      placeholder: e.g. .agents/skills
+    validations:
+      required: true
+  - type: input
+    id: invocation
+    attributes:
+      label: How a skill is invoked
+      placeholder: e.g. /vel-spec ABC-1
+    validations:
+      required: true
+  - type: textarea
+    id: explicit
+    attributes:
+      label: Keeping a skill to explicit invocation
+      description: How the agent is kept from running a skill on its own, such as a front matter key or a policy file, if you know.
+  - type: input
+    id: detect
+    attributes:
+      label: Paths that show a repository uses it
+      placeholder: e.g. .myagent/, myagent.json
+  - type: input
+    id: docs
+    attributes:
+      label: Documentation of its skills
+      description: A link to the agent's own docs on skills or custom commands.
+    validations:
+      required: true

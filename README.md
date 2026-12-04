@@ -1,5 +1,10 @@
 # velspek
 
+[![npm](https://img.shields.io/npm/v/velspek)](https://www.npmjs.com/package/velspek)
+[![test](https://github.com/OleksandrMrn/velspek/actions/workflows/test.yml/badge.svg)](https://github.com/OleksandrMrn/velspek/actions/workflows/test.yml)
+[![node](https://img.shields.io/node/v/velspek)](package.json)
+[![license](https://img.shields.io/npm/l/velspek)](LICENSE)
+
 A spec-driven development kit for AI coding agents. It gives Claude Code, Codex, Cursor, OpenCode and GitHub Copilot one set of rules, four skills and approvals that live in files, so the agent stops guessing and over-building, and a decision outlives the session it was made in.
 
 ```bash
@@ -130,6 +135,8 @@ npm test
 ```
 
 A rule has one home: `template/AGENTS.md` for the rules, the two READMEs under `template/docs/` for the process, the templates for the document formats. A skill applies them and a README explains them; neither redefines them.
+
+Issues and pull requests are welcome: [CONTRIBUTING](.github/CONTRIBUTING.md). A security problem goes through the [security policy](.github/SECURITY.md), not a public issue.
 
 ## Author and license
 
