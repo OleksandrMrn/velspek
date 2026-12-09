@@ -10,7 +10,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { askTools, detectTools, install, parseTools, uninstall } from '../bin/velspek.mjs';
+import { askTools, dependencyWarning, detectTools, install, parseTools, uninstall } from '../bin/velspek.mjs';
 import { check } from '../template/docs/specs/_tools/check.mjs';
 
 const KIT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -595,4 +595,24 @@ test('the question of init takes the marked agents on Enter and asks again after
   assert.equal(count(again.shown, 'unknown agent emacs'), 1);
   assert.equal(count(again.shown, 'Enter for the marked ones'), 2);
   await assert.rejects(ask(['claude']), /no answer to the question/);
+});
+
+test('the kit warns when package.json lists it as a dependency, and runs all the same', () => {
+  inProject(({ root, write }) => {
+    assert.equal(dependencyWarning(root), null);
+    write('package.json', '{ "name": "app", "dependencies": { "left-pad": "^1.0.0" } }\n');
+    assert.equal(dependencyWarning(root), null);
+    write('package.json', '{ not json');
+    assert.equal(dependencyWarning(root), null);
+    for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+      write('package.json', JSON.stringify({ name: 'app', [field]: { velspek: '^0.3.0' } }));
+      assert.match(dependencyWarning(root), new RegExp(`in the ${field} of package\\.json.*npm uninstall velspek.*npx velspek@latest`));
+    }
+    const warned = run('init', root, '--tools', 'claude');
+    assert.equal(warned.status, 0);
+    assert.match(warned.stderr, /^velspek: velspek is in the peerDependencies of package\.json/);
+    assert.match(warned.stdout, /installed/);
+    write('package.json', '{ "name": "app" }\n');
+    assert.equal(run('update', root).stderr, '');
+  });
 });

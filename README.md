@@ -46,6 +46,8 @@ In the root of your repository, with Node 18 or later:
 npx velspek init
 ```
 
+There is nothing to add to the project: `npx` fetches the package into its own cache, outside the repository, and runs it. The `npm i velspek` that the npm page shows puts it into the dependencies of `package.json`, where it is not needed and gets in the way: `npx velspek` then runs the copy in `node_modules`, of the version pinned there. The kit warns when it finds itself there; `npm uninstall velspek` takes it out.
+
 `init` asks which agents to install the skills for and marks the ones the repository already shows signs of:
 
 ```
@@ -80,14 +82,14 @@ What `init` does with files you already have:
 Later:
 
 ```bash
-npx velspek update
+npx velspek@latest update
 ```
 
 ```bash
 npx velspek uninstall
 ```
 
-`update` replaces the block in `AGENTS.md` and the kit's own files for the agents chosen before; a file you changed locally is kept and reported. Section 9 is never changed: it is a form for you or your agent to fill. `uninstall` removes what was installed and leaves your documents, section 9 and `.gitignore`; an `AGENTS.md` left with nothing but the kit's empty section 9 goes as a whole. Both read `.velspek.json`, the record of what was installed, so commit it.
+`npx` keeps a package it has fetched once and may run that copy again; `@latest` makes `update` take the newest version. `update` replaces the block in `AGENTS.md` and the kit's own files for the agents chosen before; a file you changed locally is kept and reported. Section 9 is never changed: it is a form for you or your agent to fill. `uninstall` removes what was installed and leaves your documents, section 9 and `.gitignore`; an `AGENTS.md` left with nothing but the kit's empty section 9 goes as a whole. Both read `.velspek.json`, the record of what was installed, so commit it.
 
 A run that cannot finish stops before it writes: a file where the kit needs a folder, a damaged `.velspek.json`, damaged markers in `AGENTS.md`. A run interrupted while writing is completed by running the same command again. A checkout that turns line endings into CRLF is not a local change.
 

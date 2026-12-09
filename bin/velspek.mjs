@@ -115,6 +115,20 @@ export async function askTools(marked, input = process.stdin, output = process.s
   throw new Error('no answer to the question: nothing was installed; "--tools <list>" names the agents without asking');
 }
 
+// A warning when package.json of the project lists the kit among its dependencies, or null. The kit is run with npx and needs no install;
+// as a dependency it only pins a version, which `npx velspek` then runs from node_modules in place of the newest. A package.json that is not JSON is not the kit's to judge.
+export function dependencyWarning(root) {
+  let manifest;
+  try {
+    manifest = JSON.parse(readText(join(root, 'package.json')) ?? 'null');
+  } catch {
+    return null;
+  }
+  const field = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].find((name) => manifest?.[name]?.velspek !== undefined);
+  if (!field) return null;
+  return `velspek is in the ${field} of package.json. The kit needs no install: npx runs it, and as a dependency it makes "npx velspek" run the copy in node_modules, of the version pinned there. Take it out with "npm uninstall velspek" and run the kit with "npx velspek@latest".`;
+}
+
 // The record of an earlier install, or null. It names the files a run may overwrite or remove, so one that is not what `install` writes stops the run.
 function readManifest(root) {
   const text = readText(join(root, MANIFEST));
@@ -366,6 +380,8 @@ async function main(argv) {
     const marked = detectTools(root);
     throw new Error(`init asks which agents to install the skills for, and there is no terminal to ask in; nothing was installed.\nName them with --tools, by name or number, or all:\n\n${agentRows(marked)}\n\n  npx velspek init --tools ${marked.join(',')}${marked === DEFAULT_TOOLS ? '' : '   (the agents marked: this project shows signs of them)'}`);
   }
+  const warning = dependencyWarning(root);
+  if (warning) console.error(`velspek: ${warning}\n`);
   const report = command === 'uninstall' ? uninstall(root, options) : install(root, options);
   for (const line of report) console.log(line);
   const done = { init: 'installed', update: 'updated', uninstall: 'removed' }[command];
