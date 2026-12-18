@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -304,6 +305,8 @@ test('a damaged manifest stops the run before anything is touched', () => {
     'an unknown tool': (manifest) => JSON.stringify({ ...manifest, tools: ['emacs'] }),
     'a checksum that is no text': (manifest) => JSON.stringify({ ...manifest, files: { 'docs/specs/README.md': 1 } }),
     'rules that are no list': (manifest) => JSON.stringify({ ...manifest, settings: { allow: 'all', deny: [] } }),
+    'no version': (manifest) => JSON.stringify({ ...manifest, version: 'latest' }),
+    'pending that is no rules': (manifest) => JSON.stringify({ ...manifest, pending: true }),
     'a path above the project': (manifest) => JSON.stringify({ ...manifest, files: { ...manifest.files, '../outside.txt': sha('mine\n') } }),
     'a path through the project and out': (manifest) => JSON.stringify({ ...manifest, files: { 'docs/../../outside.txt': sha('mine\n') } }),
   };
@@ -614,5 +617,281 @@ test('the kit warns when package.json lists it as a dependency, and runs all the
     assert.match(warned.stdout, /installed/);
     write('package.json', '{ "name": "app" }\n');
     assert.equal(run('update', root).stderr, '');
+  });
+});
+
+const noLinks = process.platform === 'win32';
+
+// Runs `body` in a project where the skill folder of one agent is a link to the folder of the other, once in each direction.
+function withLinkedSkills(body) {
+  for (const [link, folder] of [['.agents', '.claude'], ['.claude', '.agents']]) {
+    inProject((project) => {
+      mkdirSync(join(project.root, folder, 'skills'), { recursive: true });
+      mkdirSync(join(project.root, link));
+      symlinkSync(`../${folder}/skills`, join(project.root, link, 'skills'));
+      body({ ...project, link: `${link}/skills`, folder: `${folder}/skills` });
+    });
+  }
+}
+
+const SKILLS = ['vel-implement', 'vel-investigate', 'vel-review', 'vel-spec'];
+const isLink = (root, path) => lstatSync(join(root, path)).isSymbolicLink();
+
+test('agents whose skill folders are one through a symbolic link share the files through init, update, uninstall and init again', { skip: noLinks }, () => {
+  withLinkedSkills(({ root, has, link, folder }) => {
+    const whole = () => SKILLS.every((name) => has(`${folder}/${name}/SKILL.md`) && has(`${folder}/${name}/agents/openai.yaml`));
+    install(root, { tools: ['claude', 'codex'] });
+    assert.ok(whole());
+    for (const tools of [['claude'], ['codex'], ['claude', 'codex']]) {
+      install(root, { tools });
+      assert.ok(whole(), tools.join());
+      assert.deepEqual(install(root), []);
+    }
+    for (const leave of [() => uninstall(root), () => install(root, { tools: ['copilot'] })]) {
+      leave();
+      assert.ok(!has(folder));
+      assert.ok(isLink(root, link));
+      install(root, { tools: ['claude', 'codex'] });
+      assert.ok(whole());
+      assert.ok(isLink(root, link));
+      assert.deepEqual(install(root), []);
+    }
+  });
+});
+
+test('a skill the kit wrote is still the kit\'s when another agent reaches it through a symbolic link', { skip: noLinks }, () => {
+  withLinkedSkills(({ root, read, write, has, folder }) => {
+    const [from, to] = folder.startsWith('.claude') ? ['claude', 'codex'] : ['codex', 'claude'];
+    install(root, { tools: [from] });
+    // The skills as an earlier version of the kit wrote them.
+    const manifest = JSON.parse(read('.velspek.json'));
+    for (const name of SKILLS) {
+      write(`${folder}/${name}/SKILL.md`, `# ${name} of an earlier version\n`);
+      manifest.files[`${folder}/${name}/SKILL.md`] = sha(`# ${name} of an earlier version\n`);
+    }
+    write('.velspek.json', JSON.stringify(manifest));
+    const report = install(root, { tools: [to] });
+    assert.ok(!report.some((line) => line.startsWith('kept')), JSON.stringify(report));
+    for (const name of SKILLS) {
+      assert.equal(read(`${folder}/${name}/SKILL.md`), readFileSync(join(KIT, `template/skills/${name}/SKILL.md`), 'utf8').replace(/\r\n/g, '\n'));
+      assert.ok(has(`${folder}/${name}/agents/openai.yaml`));
+    }
+    uninstall(root);
+    assert.ok(!has(folder));
+  });
+});
+
+test('a file two agents reach is written once, and a link in place of a skill file goes with the file', { skip: noLinks }, () => {
+  withLinkedSkills(({ root }) => {
+    const written = [];
+    const { writeFileSync: original } = fs;
+    fs.writeFileSync = (path, ...rest) => {
+      original(path, ...rest);
+      written.push(fs.realpathSync(path));
+    };
+    syncBuiltinESMExports();
+    try {
+      install(root, { tools: ['claude', 'codex'] });
+    } finally {
+      fs.writeFileSync = original;
+      syncBuiltinESMExports();
+    }
+    const skills = written.filter((path) => path.includes('vel-'));
+    assert.equal(skills.length, 2 * SKILLS.length);
+    assert.equal(new Set(skills).size, skills.length);
+  });
+  for (const [link, folder] of [['.agents', '.claude'], ['.claude', '.agents']]) {
+    inProject(({ root, has }) => {
+      install(root, { tools: ['claude', 'codex'] });
+      rmSync(join(root, link, 'skills/vel-spec/SKILL.md'));
+      symlinkSync(`../../../${folder}/skills/vel-spec/SKILL.md`, join(root, link, 'skills/vel-spec/SKILL.md'));
+      assert.deepEqual(install(root), []);
+      uninstall(root);
+      assert.deepEqual(readdirSync(root), ['.gitignore']);
+      install(root, { tools: ['claude', 'codex'] });
+      assert.ok(has('.claude/skills/vel-spec/SKILL.md') && has('.agents/skills/vel-spec/SKILL.md'));
+    });
+  }
+});
+
+test('init creates the folder inside the project that a symbolic link names, as in a fresh clone', { skip: noLinks }, () => {
+  inProject(({ root, has }) => {
+    mkdirSync(join(root, '.agents'));
+    symlinkSync('../.claude/skills', join(root, '.agents/skills'));
+    install(root, { dryRun: true, tools: ['codex'] });
+    assert.deepEqual(readdirSync(root), ['.agents']);
+    install(root, { tools: ['codex'] });
+    assert.ok(has('.claude/skills/vel-spec/SKILL.md'));
+    assert.ok(isLink(root, '.agents/skills'));
+  });
+  inProject(({ root, write }) => {
+    write('.claude', 'a file\n');
+    mkdirSync(join(root, '.agents'));
+    symlinkSync('../.claude/skills', join(root, '.agents/skills'));
+    assert.throws(() => install(root, { tools: ['codex'] }), /\.claude is a file, and the kit needs a folder there for \.agents\/skills/);
+    assert.deepEqual(readdirSync(root).sort(), ['.agents', '.claude']);
+  });
+});
+
+test('a symbolic link that leads out of the project, or nowhere, stops the run before anything is written', { skip: noLinks }, () => {
+  inProject(({ root: parent }) => {
+    const root = join(parent, 'project');
+    const outside = join(parent, 'outside');
+    mkdirSync(root);
+    mkdirSync(outside);
+    symlinkSync(outside, join(root, 'docs'));
+    assert.throws(() => install(root, { dryRun: true }), /docs\/\S+ leads out of the project through a symbolic link/);
+    assert.throws(() => install(root), /leads out of the project/);
+    assert.deepEqual(readdirSync(outside), []);
+    assert.deepEqual(readdirSync(root), ['docs']);
+
+    rmSync(join(root, 'docs'));
+    install(root, { tools: ['claude'] });
+    renameSync(join(root, '.claude/skills'), join(outside, 'skills'));
+    symlinkSync(join(outside, 'skills'), join(root, '.claude/skills'));
+    const before = snapshot(outside);
+    assert.throws(() => uninstall(root), /\.claude\/skills\/\S+ leads out of the project/);
+    assert.deepEqual(snapshot(outside), before);
+    assert.ok(existsSync(join(root, '.velspek.json')));
+
+    rmSync(join(root, '.claude/skills'));
+    symlinkSync(join(parent, 'nowhere'), join(root, '.claude/skills'));
+    assert.throws(() => install(root), /\.claude\/skills is a symbolic link that leads nowhere/);
+  });
+});
+
+test('a permission rule taken out by hand stays out, unless forced', () => {
+  inProject(({ root, read, write }) => {
+    install(root);
+    const settings = JSON.parse(read('.claude/settings.json'));
+    settings.permissions.allow = settings.permissions.allow.filter((rule) => rule !== 'Bash(cat *)');
+    write('.claude/settings.json', `${JSON.stringify(settings, null, 2)}\n`);
+    assert.deepEqual(install(root), ["kept     .claude/settings.json without the kit's Bash(cat *), taken out after the kit added them; --force adds them again"]);
+    assert.ok(!read('.claude/settings.json').includes('Bash(cat *)'));
+    assert.deepEqual(install(root, { force: true }), ['updated  .claude/settings.json']);
+    assert.ok(read('.claude/settings.json').includes('Bash(cat *)'));
+    assert.equal(JSON.parse(read('.velspek.json')).pending, undefined);
+    assert.deepEqual(install(root), []);
+
+    write('.claude/settings.json', '{}\n');
+    assert.deepEqual(install(root), [`kept     .claude/settings.json without ${KIT_SETTINGS.allow.length + KIT_SETTINGS.deny.length} of the kit's rules, taken out after the kit added them; --force adds them again`]);
+    assert.equal(read('.claude/settings.json'), '{}\n');
+  });
+});
+
+test('a settings file that is missing as a whole is written again, as in a clone that ignores .claude', () => {
+  inProject(({ root, read }) => {
+    install(root, { tools: ['claude'] });
+    rmSync(join(root, '.claude'), { recursive: true });
+    reports(install(root), 'added    .claude/settings.json');
+    assert.deepEqual(JSON.parse(read('.claude/settings.json')).permissions, KIT_SETTINGS);
+    assert.deepEqual(install(root), []);
+  });
+});
+
+test('a run stopped around the settings knows which rules it added there', { skip: process.platform === 'win32' || process.getuid() === 0 }, () => {
+  inProject(({ root, read, write, has }) => {
+    write('.gitignore', 'node_modules/\n');
+    chmodSync(join(root, '.gitignore'), 0o444);
+    assert.throws(() => install(root), /EACCES/);
+    assert.deepEqual(JSON.parse(read('.velspek.json')).pending, KIT_SETTINGS);
+    chmodSync(join(root, '.gitignore'), 0o644);
+    install(root);
+    assert.equal(JSON.parse(read('.velspek.json')).pending, undefined);
+    uninstall(root);
+    assert.ok(!has('.claude/settings.json'));
+  });
+  inProject(({ root, read, write }) => {
+    write('.claude/settings.json', '{}\n');
+    chmodSync(join(root, '.claude/settings.json'), 0o444);
+    assert.throws(() => install(root), /EACCES/);
+    chmodSync(join(root, '.claude/settings.json'), 0o644);
+    install(root);
+    assert.deepEqual(JSON.parse(read('.claude/settings.json')).permissions, KIT_SETTINGS);
+  });
+});
+
+test('a run stopped while it takes the rules out leaves them to the next run, or to uninstall', { skip: process.platform === 'win32' || process.getuid() === 0 }, () => {
+  for (const finish of [(root) => install(root), (root) => install(root, { tools: ['codex'] }), (root) => uninstall(root)]) {
+    inProject(({ root, read, write }) => {
+      write('.claude/settings.json', '{ "model": "x" }\n');
+      install(root, { tools: ['claude', 'codex'] });
+      chmodSync(join(root, '.claude/settings.json'), 0o444);
+      assert.throws(() => install(root, { tools: ['codex'] }), /EACCES/);
+      chmodSync(join(root, '.claude/settings.json'), 0o644);
+      finish(root);
+      assert.deepEqual(JSON.parse(read('.claude/settings.json')), { model: 'x', permissions: { allow: [], deny: [] } });
+    });
+  }
+  // Stopped after the rules are out: Claude Code chosen again gets them back.
+  inProject(({ root, read, write }) => {
+    install(root, { tools: ['claude', 'codex'] });
+    write('.gitignore', 'node_modules/\n');
+    chmodSync(join(root, '.gitignore'), 0o444);
+    assert.throws(() => install(root, { tools: ['codex'] }), /EACCES/);
+    chmodSync(join(root, '.gitignore'), 0o644);
+    install(root, { tools: ['claude', 'codex'] });
+    assert.deepEqual(JSON.parse(read('.claude/settings.json')).permissions, KIT_SETTINGS);
+  });
+});
+
+test('a rule taken out by hand stays out when a run that adds another one is stopped', { skip: process.platform === 'win32' || process.getuid() === 0 }, () => {
+  inProject(({ root, read, write }) => {
+    install(root);
+    const without = (rules, ...gone) => ({ ...rules, allow: rules.allow.filter((rule) => !gone.includes(rule)) });
+    write('.claude/settings.json', JSON.stringify({ permissions: without(KIT_SETTINGS, 'Bash(cat *)', 'Bash(wc *)') }));
+    // As if the installed version of the kit had no rule for wc yet.
+    const manifest = JSON.parse(read('.velspek.json'));
+    write('.velspek.json', JSON.stringify({ ...manifest, settings: without(manifest.settings, 'Bash(wc *)') }));
+    chmodSync(join(root, '.claude/settings.json'), 0o444);
+    assert.throws(() => install(root), /EACCES/);
+    chmodSync(join(root, '.claude/settings.json'), 0o644);
+    reports(install(root), "without the kit's Bash(cat *)");
+    const { allow } = JSON.parse(read('.claude/settings.json')).permissions;
+    assert.ok(allow.includes('Bash(wc *)'));
+    assert.ok(!allow.includes('Bash(cat *)'));
+  });
+});
+
+test('the record of a newer velspek stops the run, unless forced', () => {
+  inProject(({ root, read, write }) => {
+    install(root);
+    const manifest = JSON.parse(read('.velspek.json'));
+    write('.velspek.json', JSON.stringify({ ...manifest, version: '99.0.0' }));
+    const before = snapshot(root);
+    assert.throws(() => install(root), /written by velspek 99\.0\.0.*--force/);
+    assert.throws(() => uninstall(root), /written by velspek 99\.0\.0/);
+    const failed = run('update', root);
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /^velspek: \.velspek\.json was written by velspek 99\.0\.0/);
+    assert.deepEqual(snapshot(root), before);
+    install(root, { force: true });
+    assert.equal(JSON.parse(read('.velspek.json')).version, manifest.version);
+  });
+});
+
+test('a run names the skills of 0.2.0 that the project text of AGENTS.md still calls', () => {
+  inProject(({ root, read, write }) => {
+    install(root);
+    write('AGENTS.md', edit(read('AGENTS.md'), ['- Layout:', '- Layout: specs in `docs/specs/`, reviews in src/review/'], ['- Integration branch (PR target):', '- Integration branch (PR target and the base of `/review` diffs): develop\n- Agent tooling: skills `/spec`, `/implement`, `/review`, `/investigate`; `$spec` in Codex']));
+    // A run of the version installed says nothing: the names may be the project's own.
+    assert.deepEqual(install(root), []);
+    write('.velspek.json', edit(read('.velspek.json'), [/"version": "[^"]*"/.exec(read('.velspek.json'))[0], '"version": "0.2.0"']));
+    reports(install(root), "note     AGENTS.md names /review, /spec, /implement, /investigate, $spec outside the kit's block, the skills of 0.2.0, now /vel-review, /vel-spec, /vel-implement, /vel-investigate, $vel-spec: an agent follows the project's text over the block, so change the lines that mean these skills by hand");
+    assert.deepEqual(install(root), []);
+  });
+});
+
+test('a run warns when AGENTS.md is past what Codex reads by default', () => {
+  inProject(({ root, write }) => {
+    write('AGENTS.md', `# Our rules\n\n${'- A rule of the project that takes some room.\n'.repeat(300)}`);
+    reports(install(root, { dryRun: true }), 'warning  AGENTS.md is 33.');
+    reports(install(root), 'Codex reads only the first 32 KiB of AGENTS.md files by default');
+    reports(install(root), 'warning  AGENTS.md');
+    assert.ok(!install(root, { tools: ['claude'] }).some((line) => line.startsWith('warning')));
+    assert.deepEqual(install(root), []);
+  });
+  inProject(({ root }) => {
+    assert.ok(!install(root).some((line) => line.startsWith('warning')));
   });
 });

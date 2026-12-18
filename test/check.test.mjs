@@ -1,7 +1,8 @@
 // Tests of the check the kit installs: node --test test/check.test.mjs
 
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -52,11 +53,14 @@ function investigation(...pairs) {
   return edit(INVESTIGATION, ['slug: <slug>', 'slug: shop'], ...pairs);
 }
 
+// The template turned into a ready investigation: its placeholders and ellipses filled in.
 const READY = [
   ['status: draft', 'status: ready'],
   ['date:', 'date: 2026-10-02'],
   [/\| open \|/g, '| covered |'],
   ['- D1 (<date>).', '- D1 (2026-10-01).'],
+  [/<[^<>\n]+>/g, 'filled'],
+  [/…/g, 'filled'],
 ];
 
 test('the kit as shipped has no problems', () => {
@@ -147,4 +151,98 @@ test('an investigation matches its folder and is ready only when complete', () =
   reports(open, 'needs date');
   reports(open, "'Coverage' has an open area");
   reports(open, "'Decisions' has no entry");
+  reports(problems({ [`${folder}/investigation.md`]: investigation(...READY.slice(0, -1)) }), "line 52 is the template's '- Options: a) …; b) …', not filled in");
+  reports(problems({ [`${folder}/investigation.md`]: investigation(...READY.slice(0, -2)) }), 'line 3 keeps the template\'s <short title>');
+  reports(problems({ [`${folder}/investigation.md`]: investigation(...READY), [`${folder}/roadmap.md`]: '- S1. Done.\n- S2. ….\n' }), "roadmap.md: line 2 is the template's '- S2. ….', not filled in");
+  const template = fixture('docs/investigations/_template/roadmap.md').replace('slug: <slug>', 'slug: shop');
+  reports(problems({ [`${folder}/investigation.md`]: investigation(...READY), [`${folder}/roadmap.md`]: template }), 'keeps the template\'s <what is done>');
+  assert.deepEqual(problems({ [`${folder}/investigation.md`]: investigation(...READY), [`${folder}/roadmap.md`]: '- S1. Run `deploy <name>` on staging.\n' }), []);
+});
+
+test('dates are dates the calendar has', () => {
+  reports(spec(['date: 2026-10-05', 'date: 2026-13-84']), 'needs approved_by and date');
+  reports(spec(['date: 2026-10-05', 'date: 2026-02-30']), 'needs approved_by and date');
+  reports(spec(['Checked: R. Reviewer, 2026-10-07', 'Checked: R. Reviewer, 2026-10-32']), "'Checked' of S2 must be");
+  const folder = 'docs/investigations/shop';
+  reports(problems({ [`${folder}/investigation.md`]: investigation(...READY, ['date: 2026-10-02', 'date: 2026-02-29']), [`${folder}/roadmap.md`]: '- S1. Done.\n' }), 'needs date');
+  reports(problems({ [`${folder}/investigation.md`]: investigation(...READY, [/^- D1 \([^)]*\)/m, '- D1 (2026-02-30)']), [`${folder}/roadmap.md`]: '- S1. Done.\n' }), 'D1 has the date 2026-02-30');
+  reports(spec([/^- \[\d{4}-\d{2}-\d{2}\]/m, '- [2026-02-30]']), "'Log' has an entry with the date 2026-02-30");
+  for (const date of ['', ' YYYY-MM-DD', ' 2026-02-30']) {
+    const dated = (status) => problems({ 'docs/adr/0001-a.md': edit(adr('0001', status), ['date: 2026-10-01', `date:${date}`]) });
+    reports(dated('accepted'), '0001-a.md: an accepted ADR needs date (YYYY-MM-DD)');
+    assert.deepEqual(dated('proposed'), []);
+  }
+});
+
+test('every step of a ready roadmap has text', () => {
+  const steps = (roadmap) => problems({ 'docs/investigations/shop/investigation.md': investigation(...READY), 'docs/investigations/shop/roadmap.md': roadmap });
+  for (const step of ['- S1. ….', '- S1. …', '- S1.', '- S1.   ', '- S7. ...']) {
+    assert.deepEqual(steps(`${step}\n\nText below.\n`), [`docs/investigations/shop/roadmap.md: '${step.trim()}' has no text, as in '- S1. <step>'`]);
+    assert.equal(steps(`- S1. Done.\n${step}\n`).length, 1);
+  }
+  assert.equal(steps('- S1. Done.\n- S2. ….\n').length, 1);
+  assert.deepEqual(steps('- S1. Зроблено.\n'), []);
+});
+
+test('past the draft every task names requirements that exist, and every requirement has a task', () => {
+  reports(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R1, R9)']), "T3 names 'R9', which is not a requirement under 'Requirements'");
+  reports(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R1)']), 'R3 has no task');
+  reports(spec(['- [x] T3 (R1, R3)', '- [x] T3']), 'T3 names no requirement');
+  assert.deepEqual(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R1–R3)']), []);
+  assert.deepEqual(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R1-R2, R3)']), []);
+  reports(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R1–R9)']), "T3 names 'R9', which is not a requirement");
+  reports(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R3–R1)']), "T3 names 'R3–R1', which is not a requirement");
+  reports(spec(['- [x] T3 (R1, R3)', '- [x] T3 (R1–R999999999)']), "T3 names 'R1–R999999999', which is not a requirement");
+  reports(spec(['- R2.', '- R7.']), 'the requirements must be R1, R2, … in order');
+  const noRequirements = edit(EXAMPLE, [/## Requirements\n[\s\S]*?\n## Constraints/, '## Constraints']);
+  reports(problems({ [SPEC]: noRequirements }), 'an implemented spec needs requirements');
+  const draft = edit(EXAMPLE, ['status: implemented', 'status: draft'], ['- [x] T3 (R1, R3)', '- [x] T3 (R9)']);
+  assert.deepEqual(problems({ [SPEC]: draft }), []);
+});
+
+test('a spec past its draft and an accepted ADR keep none of the template', () => {
+  reports(spec(['- R3. A successful', '- R3. <statement>. A successful']), "keeps the template's <statement>");
+  reports(spec(['title: Limit', 'title: <short title> Limit']), "line 3 keeps the template's <short title>");
+  assert.deepEqual(spec(['- R3. A successful', '- R3. `<statement>` in a code span. A successful']), []);
+  assert.deepEqual(spec(['- R3. A successful', '- R3. ``a ` <statement>`` in a code span. A successful']), []);
+  reports(spec(['- R3. A successful', '- R3. `a` <statement> `b`. A successful']), "keeps the template's <statement>");
+  for (const [open, close] of [['```bash', '```'], ['~~~', '~~~'], ['````', '```\nnpm test -- <path>\n````']]) {
+    const block = (after) => spec(['## Verification\n', `## Verification\n\n${open}\nnpm test -- <path>\n${close}\n${after}\n`]);
+    assert.deepEqual(block(''), []);
+    reports(block('Then <path>.'), "keeps the template's <path>");
+  }
+  assert.deepEqual(problems({ [SPEC]: edit(EXAMPLE, ['status: implemented', 'status: draft'], ['- R3. A successful', '- R3. <statement>. A successful']) }), []);
+  reports(problems({ 'docs/adr/0001-a.md': adr('0001', 'accepted').replace('title: A decision', 'title: <short title>') }), "keeps the template's <short title>");
+  assert.deepEqual(problems({ 'docs/adr/0001-a.md': adr('0001', 'proposed').replace('title: A decision', 'title: <short title>') }), []);
+});
+
+test('--ticket checks the spec of that ticket only', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kit-check-'));
+  try {
+    cpSync(join(KIT, 'docs'), join(root, 'docs'), { recursive: true });
+    writeFileSync(join(root, SPEC), EXAMPLE);
+    writeFileSync(join(root, 'docs/specs/ABC-9-other.md'), EXAMPLE.replace('ticket: ABC-123', 'ticket: ABC-9').replace('date: 2026-10-05', 'date: October'));
+    writeFileSync(join(root, 'docs/adr/first.md'), adr('0001', 'accepted'));
+    assert.deepEqual(check(root, { ticket: 'ABC-123' }), []);
+    reports(check(root, { ticket: 'ABC-9' }), 'ABC-9-other.md: an implemented spec needs approved_by and date');
+    assert.equal(check(root, { ticket: 'ABC-9' }).length, 1);
+    assert.deepEqual(check(root, { ticket: 'ABC-1' }), ["docs/specs: no spec ABC-1-<slug>.md with 'ticket: ABC-1'"]);
+    // Files of other tickets are not read, so one without read access does not stop the check.
+    if (process.platform !== 'win32' && process.getuid() !== 0) {
+      chmodSync(join(root, 'docs/specs/ABC-9-other.md'), 0o000);
+      assert.deepEqual(check(root, { ticket: 'ABC-123' }), []);
+      chmodSync(join(root, 'docs/specs/ABC-9-other.md'), 0o644);
+    }
+    writeFileSync(join(root, 'docs/specs/ABC-123-A-other.md'), EXAMPLE.replace('ticket: ABC-123', 'ticket: ABC-123-A'));
+    assert.deepEqual(check(root, { ticket: 'ABC-123' }), []);
+    writeFileSync(join(root, 'docs/specs/ABC-1-broken.md'), 'no front matter\n');
+    assert.deepEqual(check(root, { ticket: 'ABC-1' }), ["docs/specs/ABC-1-broken.md: no front matter between two '---' lines"]);
+    reports(check(root), "docs/adr/first.md: the name must be '0001-<slug>.md'");
+    const cli = (...args) => spawnSync(process.execPath, [join(KIT, 'docs/specs/_tools/check.mjs'), ...args], { encoding: 'utf8' });
+    assert.equal(cli(root, '--ticket', 'ABC-123').stdout, 'ok\n');
+    assert.equal(cli('--ticket', 'ABC-1', root).status, 1);
+    assert.match(cli(root, '--ticket').stdout, /--ticket needs the ticket key/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
