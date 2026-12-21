@@ -1,7 +1,7 @@
 // Structural check of the specs, ADRs and investigations of a repository.
 // Usage: node docs/specs/_tools/check.mjs [repository root] [--ticket <TICKET>]
 // Prints every problem and exits with 1, or prints "ok". With --ticket only the spec of that ticket is checked.
-// The rules are in docs/specs/README.md, "Tooling".
+// The rules are in docs/specs/_tools/README.md, "Check".
 
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -180,13 +180,33 @@ function checkSpecs(root, problems, ticket) {
   if (ticket !== undefined && !found) problems.push(`docs/specs: no spec ${ticket}-<slug>.md with 'ticket: ${ticket}'`);
 }
 
+// An ADR of the kit begins with a front matter that has `id`. Any other document in docs/adr is history,
+// such as the ADRs a project wrote in another format before the kit: it stays as it is and is not checked.
+function isAdr(root, path) {
+  const lines = text(join(root, path)).split('\n');
+  const end = lines.indexOf('---', 1);
+  return lines[0] === '---' && lines.slice(1, end < 0 ? undefined : end).some((line) => line.startsWith('id:'));
+}
+
 function checkAdrs(root, problems) {
   const template = read(root, 'docs/adr/_template.md', problems);
   if (!template) return;
   const adrs = new Map();
+  // A number is taken once, by an ADR or by a document of history; of two that share one, the ADR is the one to renumber.
+  const take = (number, doc) => {
+    const other = adrs.get(number);
+    if (!other) return void adrs.set(number, doc);
+    if (doc.history && other.history) return;
+    const [renumbered, kept] = doc.history ? [other, doc] : [doc, other];
+    problems.push(`${renumbered.path}: number ${number} is also used by ${kept.path}`);
+  };
   for (const name of names(root, 'docs/adr', isDocument)) {
     const path = `docs/adr/${name}`;
     const number = /^(\d{4})-.+\.md$/.exec(name)?.[1];
+    if (!isAdr(root, path)) {
+      if (number) take(number, { path, fields: {}, history: true });
+      continue;
+    }
     if (!number) {
       problems.push(`${path}: the name must be '0001-<slug>.md'`);
       continue;
@@ -199,14 +219,14 @@ function checkAdrs(root, problems) {
       if (!isDate(doc.fields.date)) problems.push(`${path}: an accepted ADR needs date (YYYY-MM-DD)`);
     }
     if (doc.fields.id !== number) problems.push(`${path}: id '${doc.fields.id}' differs from the number in the file name`);
-    if (adrs.has(number)) problems.push(`${path}: number ${number} is also used by ${adrs.get(number).path}`);
-    else adrs.set(number, doc);
+    take(number, doc);
   }
   for (const doc of adrs.values()) {
     const old = doc.fields.supersedes;
     if (!old) continue;
-    if (!adrs.has(old)) problems.push(`${doc.path}: supersedes '${old}', which does not exist`);
-    else if (doc.fields.status === 'accepted' && adrs.get(old).fields.status !== 'superseded') problems.push(`${adrs.get(old).path}: superseded by ${doc.path}, so its status must be superseded`);
+    const superseded = adrs.get(old);
+    if (!superseded) problems.push(`${doc.path}: supersedes '${old}', which does not exist`);
+    else if (doc.fields.status === 'accepted' && !superseded.history && superseded.fields.status !== 'superseded') problems.push(`${superseded.path}: superseded by ${doc.path}, so its status must be superseded`);
   }
 }
 

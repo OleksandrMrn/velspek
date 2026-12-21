@@ -65,7 +65,7 @@ test('init installs the rules, both sets of skills, the docs and a manifest', ()
     assert.match(claude, /^disable-model-invocation: true$/m);
     assert.equal(codex, claude);
     assert.equal(read('.agents/skills/vel-spec/agents/openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
-    for (const path of ['docs/specs/README.md', 'docs/specs/_template/spec.md', 'docs/specs/_tools/check.mjs', 'docs/adr/_template.md', 'docs/investigations/_template/roadmap.md', '.gitignore', '.claude/settings.json']) {
+    for (const path of ['docs/specs/README.md', 'docs/specs/_template/spec.md', 'docs/specs/_tools/check.mjs', 'docs/specs/_tools/README.md', 'docs/adr/_template.md', 'docs/investigations/_template/roadmap.md', '.gitignore', '.claude/settings.json']) {
       assert.ok(has(path), path);
     }
     assert.ok(!has('docs/specs/_tools/check.test.mjs'));
@@ -418,7 +418,10 @@ test('init names the documents of the project that the check does not accept', (
     const done = run('init', root, '--tools', 'claude');
     assert.equal(done.status, 0, done.stderr);
     assert.match(done.stdout, /docs\/specs\/overview\.md: no front matter/);
-    assert.match(done.stdout, /docs\/adr\/0001-record-architecture-decisions\.md: no front matter/);
+    // An ADR in another format is history, which the check leaves alone.
+    assert.match(done.stdout, /reports 1 problem\(s\)/);
+    assert.doesNotMatch(done.stdout, /0001-record-architecture-decisions/);
+    assert.equal(read('docs/adr/0001-record-architecture-decisions.md'), '# 1. Record architecture decisions\n');
     assert.equal(read('docs/specs/overview.md'), '# Overview\n');
     assert.doesNotMatch(run('init', root, '--dry-run').stdout, /no front matter/);
   });

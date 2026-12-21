@@ -520,14 +520,14 @@ async function main(argv) {
     const calls = [...new Set(spec.map(({ call }) => call))].map((call) => `${call}vel-spec <TICKET> in ${spec.filter((adapter) => adapter.call === call).map(({ label }) => label).join(', ')}`);
     const steps = ['Fill section 9 of AGENTS.md: chat language, stack, commands, ticket key, branches.'];
     steps.push(...adapters.flatMap(({ next }) => next ?? []));
-    steps.push('Open a new agent session and check that AGENTS.md is loaded (docs/specs/README.md, "Tooling").');
+    steps.push('Open a new agent session and check that AGENTS.md is loaded (docs/specs/_tools/README.md, "AGENTS.md").');
     if (calls.length) steps.push(`Write the first spec: ${calls.join('; ')}.`);
     console.log(`\nNext:\n${steps.map((step, index) => `  ${index + 1}. ${step}`).join('\n')}`);
   }
   const problems = check(root);
   if (problems.length) {
     console.log(`\nThe check the skills run, node docs/specs/_tools/check.mjs, reports ${problems.length} problem(s) in this project:\n${problems.map((problem) => `  ${problem}`).join('\n')}`);
-    console.log('It reads the documents under docs/specs, docs/adr and docs/investigations as specs, ADRs and investigations (docs/specs/README.md, "Tooling"). Nothing was changed in them.');
+    console.log('It reads the documents under docs/specs, docs/adr and docs/investigations as specs, ADRs and investigations (docs/specs/_tools/README.md, "Check"). Nothing was changed in them.');
   }
 }
 

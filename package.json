@@ -1,6 +1,6 @@
 {
   "name": "velspek",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Spec-driven development kit for AI coding agents (Claude Code, Codex, Cursor, OpenCode, GitHub Copilot): rules, skills and approval gates recorded in files.",
   "keywords": [
     "spec-driven-development",
