@@ -66,6 +66,4 @@ Every investigation covers these areas; one that does not apply is closed with `
 
 ## Tooling
 
-- **Skill.** `vel-investigate` lives in the skills folder of each agent the kit was installed for and is invoked explicitly only: `/vel-investigate <slug>` in Claude Code, Cursor and Copilot, `$vel-investigate <slug>` in Codex, `@vel-investigate <slug>` in OpenCode (`docs/specs/README.md`, "Tooling"). The copies are identical.
-- **Check.** `node docs/specs/_tools/check.mjs` checks every folder here, and `/vel-investigate` runs it before it reports: `investigation.md` has the template's front matter keys, an allowed status and a `slug` equal to the folder name; a `ready` investigation has a date, no `open` area in "Coverage", at least one decision (`- D<n>`) and a `roadmap.md` with at least one step (`- S<n>.`), each step with text, and neither file keeps a placeholder of its template, such as `<what is done>`, or a template line with `…` such as `- S2. ….`. The content itself is not checked: whether the decisions are sound is the user's call when setting `ready`. The front matter format is described in `docs/specs/README.md`, "Tooling".
-- Communication in chat follows AGENTS.md section 7; the files are in English like the rest of the repository.
+The skill and how each agent invokes it, and what `node docs/specs/_tools/check.mjs` checks in a folder here: [docs/specs/_tools/README.md](../specs/_tools/README.md). Communication in chat follows AGENTS.md section 7; the files are in English like the rest of the repository.

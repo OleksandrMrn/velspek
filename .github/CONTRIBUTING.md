@@ -29,7 +29,7 @@ The layout of the repository and the rule that each rule has one home are in the
 ## Adding an agent
 
 1. One entry in `ADAPTERS` in `bin/velspek.mjs`: its label, the folder it reads skills from, how a skill is invoked in it and the paths that show a repository uses it.
-2. A row in "Tooling" of `template/docs/specs/README.md`, and the agent in `README.md` wherever the agents are listed.
+2. A row in "Skills" of `template/docs/specs/_tools/README.md`, and the agent in `README.md` wherever the agents are listed.
 3. Tests in `test/cli.test.mjs` for `init`, `update` and `uninstall` with the agent.
 4. In the pull request: the version of the agent you ran it in, and what it did with the skills: they are listed, each `vel-*` name reaches the kit's skill, and the agent does not run a skill on its own.
 

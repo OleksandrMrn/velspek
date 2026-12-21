@@ -140,6 +140,21 @@ test('ADRs are numbered files whose ids and supersedes match', () => {
   reports(problems({ 'docs/adr/0001-old.md': adr('0001', 'accepted'), 'docs/adr/0002-new.md': adr('0002', 'accepted', '0001') }), 'its status must be superseded');
 });
 
+test('a document in docs/adr without the front matter of an ADR is history: not checked, its number taken', () => {
+  const nygard = '# 1. Record architecture decisions\n\nDate: 2019-03-01\n\n## Status\n\nAccepted\n';
+  const madr = '---\nstatus: accepted\ndate: 2021-06-01\ndeciders: the team\n---\n\n# Use PostgreSQL\n';
+  assert.deepEqual(problems({ 'docs/adr/0001-record-architecture-decisions.md': nygard, 'docs/adr/0002-use-postgresql.md': madr, 'docs/adr/notes.md': 'Notes.\n' }), []);
+  assert.deepEqual(problems({ 'docs/adr/0001-old.md': nygard, 'docs/adr/0002-new.md': adr('0002', 'accepted', '0001') }), []);
+  assert.deepEqual(problems({ 'docs/adr/0001-first.md': nygard, 'docs/adr/0001-second.md': madr }), []);
+  for (const [history, own] of [['0001-a.md', '0001-b.md'], ['0001-b.md', '0001-a.md']]) {
+    assert.deepEqual(problems({ [`docs/adr/${history}`]: nygard, [`docs/adr/${own}`]: adr('0001', 'accepted') }), [`docs/adr/${own}: number 0001 is also used by docs/adr/${history}`]);
+  }
+  // An ADR of the kit stays one when its front matter is damaged, and is reported.
+  reports(problems({ 'docs/adr/0001-a.md': adr('0001', 'accepted').replace('\n---\n\n# ADR', '\n\n# ADR') }), '0001-a.md: no front matter');
+  reports(problems({ 'docs/adr/0001-a.md': adr('0001', 'accepted').replace('title: A decision\n', '') }), '0001-a.md: front matter keys');
+  reports(problems({ 'docs/adr/0001-a.md': adr('0001', 'accepted').replace(/\n/g, '\r\n').replace('status: accepted', 'status: final') }), "status 'final' is not one of");
+});
+
 test('an investigation matches its folder and is ready only when complete', () => {
   const folder = 'docs/investigations/shop';
   const roadmap = '---\nslug: shop\ninvestigation: ./investigation.md\n---\n\n- S1. Check the payment API.\n';
