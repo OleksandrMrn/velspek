@@ -148,6 +148,6 @@ Issues and pull requests are welcome: [CONTRIBUTING](.github/CONTRIBUTING.md). A
 
 Next: long-term project memory for agents, in design.
 
-## Author and license
+## License
 
-Made by OleksandrMrn. Released under the MIT License, see [LICENSE](LICENSE).
+Released under the MIT License, see [LICENSE](LICENSE).
