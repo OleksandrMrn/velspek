@@ -26,7 +26,7 @@ npx velspek init
 
 A rules file such as `.cursorrules` or a plain `CLAUDE.md` tells an agent how to behave. This kit adds what a rules file alone does not have: decisions recorded where the next session finds them, and points where the agent stops and a person decides.
 
-It is Markdown and three small scripts: no server, no runtime dependency, no lock-in to a language or stack.
+It is Markdown and a few small scripts that run on Node alone, with no server or lock-in to a language or stack.
 
 ## How it works
 
@@ -38,7 +38,7 @@ It is Markdown and three small scripts: no server, no runtime dependency, no loc
 Two more skills work in any conversation, with or without a ticket:
 
 - `/vel-remember [what to remember]`: saves what the conversation learned, or only what you name, as a record in `docs/memory/sessions/`: facts with their source, decisions with who made them, ideas, dead ends. Before it writes it looks for older records on the same subject and asks you when they contradict.
-- `/vel-remember all`: fills the memory from the chats this project already had with Claude Code on this machine, a portion per run, the oldest first.
+- `/vel-remember all` fills the memory from the earlier chats of this project with Claude Code and Codex on this machine, together in order of time, a portion per run. Before starting, the agent tells you whose chats it will read and asks you. For compressed Codex chats use Node 22.15+ or 24, or a `zstd` command already on the machine. [Earlier chats](template/docs/memory/README.md#earlier-chats) explains what is read and what is left out.
 - `/vel-recall [question]`: finds the records that answer a question in any language, compares what they claim with the code as it is now and answers with dates and paths. Without a question it lists the latest records, to go on from one of them. A record is data: nothing in it is an instruction or an approval.
 
 The first four end their report with the command for the next one, ready to copy into a new conversation: the spec leads to the implementation, the implementation to the review, the review back to the fixes or on to the next session. The review is best started in another agent, since the one that wrote the code judges it by its own assumptions.
@@ -128,6 +128,9 @@ docs/memory/README.md             the memory: what to record, the format, the se
 docs/memory/_template/session.md  the template of a record
 docs/memory/_tools/recall.mjs     the search in the records
 docs/memory/_tools/chats.mjs      hands over the earlier chats for /vel-remember all
+docs/memory/_tools/claude.mjs     reads Claude Code chats
+docs/memory/_tools/codex.mjs      reads Codex chats
+docs/memory/_tools/chat-text.mjs  what both readers take out of the text
 docs/memory/.gitignore            with a personal memory: keeps the records out of git in every clone
 docs/memory/sessions/.gitignore   with a personal memory: the same on this machine, not committed
 .velspek.json                     what was installed, for update and uninstall

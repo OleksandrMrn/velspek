@@ -1,6 +1,6 @@
 # Contributing to velspek
 
-Issues and pull requests are welcome. velspek is small on purpose: Markdown, one installer and three small scripts, with no runtime dependency. A change keeps it that way.
+Issues and pull requests are welcome. velspek is small on purpose. The kit consists of Markdown, one installer and a few small scripts with no runtime dependency. A change keeps it that way.
 
 ## Before you start
 

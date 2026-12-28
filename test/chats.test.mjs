@@ -2,13 +2,16 @@
 
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import * as zlib from 'node:zlib';
 
 import { findChats, localDate } from '../template/docs/memory/_tools/chats.mjs';
+import { readRollout } from '../template/docs/memory/_tools/codex.mjs';
 import { check } from '../template/docs/specs/_tools/check.mjs';
 
 const KIT = resolve(dirname(fileURLToPath(import.meta.url)), '../template');
@@ -21,18 +24,27 @@ const line = (type, at, content, more = {}) => ({ type, uuid: `u${(count += 1)}`
 const user = (at, text, more) => line('user', at, text, { origin: { kind: 'human' }, ...more });
 const agent = (at, text, more) => line('assistant', at, [{ type: 'thinking', thinking: 'HIDDEN' }, { type: 'text', text }, { type: 'tool_use', id: 't', name: 'Bash', input: { command: 'HIDDEN' } }], more);
 
-// Runs `body` with a project, a folder of Claude Code next to it and helpers for both.
+// Runs `body` with a project and both chat folders next to it. Neither reader sees real chats.
 function inProject(body) {
   const top = realpathSync(mkdtempSync(join(tmpdir(), 'kit-chats-')));
   const root = join(top, 'app');
   const claude = join(top, 'claude');
+  const codex = join(top, 'codex');
   mkdirSync(claude);
   cpSync(join(KIT, 'docs'), join(root, 'docs'), { recursive: true });
   const chat = (folder, id, cwd, ...lines) => {
     mkdirSync(join(claude, 'projects', folder), { recursive: true });
     writeFileSync(join(claude, 'projects', folder, `${id}.jsonl`), `${lines.map((entry) => JSON.stringify({ ...(cwd ? { cwd } : {}), sessionId: id, ...entry })).join('\n')}\n`);
   };
-  const env = { ...process.env, CLAUDE_CONFIG_DIR: claude, CLAUDE_CODE_SESSION_ID: '' };
+  const rollout = (id, rows, meta = {}, { archived, name = id, home = codex } = {}) => {
+    const folder = archived ? join(home, 'archived_sessions') : join(home, 'sessions/2026/10/01');
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, `rollout-2026-10-01T10-00-00-${name}.jsonl`);
+    const first = { type: 'session_meta', payload: { id, cwd: root, source: 'cli', ...meta } };
+    writeFileSync(file, [first, ...rows].map((row, ordinal) => typeof row === 'string' ? row : JSON.stringify({ ordinal, ...row })).join('\n') + '\n');
+    return file;
+  };
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: claude, CLAUDE_CODE_SESSION_ID: '', CODEX_HOME: codex, CODEX_THREAD_ID: '', CODEX_SESSION_ID: '' };
   const script = join(root, 'docs/memory/_tools/chats.mjs');
   // The portion the last `next` named: its name, and the text of its file.
   let last;
@@ -52,10 +64,10 @@ function inProject(body) {
   const start = (...args) => new Promise((resolved) => {
     execFile(process.execPath, [script, ...args], { cwd: tmpdir(), env }, (error, stdout, stderr) => resolved({ status: error?.code ?? 0, stdout, stderr }));
   });
-  const find = (options) => findChats(root, { claude, now: NOW, session: '', ...options });
+  const find = (options) => findChats(root, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', ...options });
   const clean = () => rmSync(top, { recursive: true, force: true });
   try {
-    const wait = body({ top, root, claude, chat, run, start, find, portion, batch, whole });
+    const wait = body({ top, root, claude, codex, env, chat, rollout, run, start, find, portion, batch, whole });
     if (wait) return wait.finally(clean);
   } catch (error) {
     clean();
@@ -66,48 +78,49 @@ function inProject(body) {
 
 const ids = ({ chats }) => chats.map(({ id }) => id);
 
-test('the chats of a project are found by the folder recorded in them, whatever their own folder is called', () => {
-  inProject(({ top, root, chat, find }) => {
+test('the chats of a project are found by the folder recorded in them, whatever their own folder is called', async () => {
+  await inProject(async ({ top, root, chat, find }) => {
     chat('-short', 'b', join(root, 'src'), user('11-02T10:00', 'Second.'));
     chat('-any-hash', 'a', root, user('11-01T10:00', 'First.'));
     chat('-short', 'other', `${root}-2`, user('11-01T10:00', 'A neighbour with a longer name.'));
     chat('-short', 'nowhere', null, user('11-01T10:00', 'No folder.'));
     chat('-old', 'old', join(top, 'before'), user('10-01T10:00', 'Under the old name.'));
-    const found = find();
+    const found = await find();
     assert.deepEqual(ids(found), ['a', 'b']);
     assert.equal(found.unknown, 1);
     // A folder that was next to the project or is called like it, and is gone, is pointed out, and taken only when it is named.
     chat('-tree', 'tree', join(top, 'trees/app/fix'), user('10-02T10:00', 'In a worktree that was removed.'));
     chat('-tree', 'far', join(top, 'trees/other/fix'), user('10-02T10:00', 'Of another project.'));
-    assert.deepEqual([...find().gone].sort(), [[join(top, 'app-2'), 1], [join(top, 'before'), 1], [join(top, 'trees/app/fix'), 1]]);
-    assert.deepEqual(ids(find({ from: [join(top, 'before')] })), ['old', 'a', 'b']);
-    assert.deepEqual(find({ from: [join(top, 'nothing')] }).empty, [join(top, 'nothing')]);
+    assert.deepEqual([...(await find()).gone].sort(), [[join(top, 'app-2'), 1], [join(top, 'before'), 1], [join(top, 'trees/app/fix'), 1]]);
+    assert.deepEqual(ids(await find({ from: [join(top, 'before')] })), ['old', 'a', 'b']);
+    assert.deepEqual((await find({ from: [join(top, 'nothing')] })).empty, [join(top, 'nothing')]);
   });
-  inProject(({ top, root, claude, chat, find }) => {
+  await inProject(async ({ top, root, claude, chat, find }) => {
     // The folder of a tool's output deeper in a line is not the one of the chat.
     chat('-p', 'foreign', undefined, user('11-01T10:00', 'Foreign.', { toolUseResult: { cwd: root }, cwd: join(top, 'elsewhere') }));
     // A chat may open with a large attachment, and the spacing of the JSON is not fixed.
     chat('-p', 'large', undefined, { type: 'attachment', data: 'я'.repeat(400000) }, user('11-02T10:00', 'Large.', { cwd: root }));
     writeFileSync(join(claude, 'projects', '-p', 'spaced.jsonl'), JSON.stringify(user('11-03T10:00', 'Spaced.', { cwd: root }), null, 1).replace(/\n/g, ''));
-    assert.deepEqual(ids(find()), ['large', 'spaced']);
-    assert.equal(find().unknown, 0);
+    assert.deepEqual(ids(await find()), ['large', 'spaced']);
+    assert.equal((await find()).unknown, 0);
   });
 });
 
-test('the chats of other worktrees belong to the project', () => {
-  inProject(({ top, root, chat, find }) => {
+test('the chats of other worktrees belong to the project', async () => {
+  await inProject(async ({ top, root, chat, rollout, find }) => {
     const git = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: root, stdio: 'ignore' });
     git('init', '-q');
     git('add', '.');
     git('commit', '-qm', 'one');
     git('worktree', 'add', '-q', join(top, 'tree'));
     chat('-tree', 'tree', join(top, 'tree'), user('11-01T10:00', 'In a worktree.'));
-    assert.deepEqual(ids(find()), ['tree']);
+    rollout('other', [said('11-02T10:00', 'item-1', 'There too.')], { cwd: join(top, 'tree', 'src') });
+    assert.deepEqual(ids(await find()), ['tree', 'other']);
   });
 });
 
-test('a folder that goes by two names is one folder', (t) => {
-  inProject(({ top, root, claude, chat }) => {
+test('a folder that goes by two names is one folder', async (t) => {
+  await inProject(async ({ top, root, claude, codex, chat }) => {
     // Another case stands in for the short names of Windows, where the disk ignores case.
     const other = top.replace('kit-chats-', 'KIT-CHATS-');
     if (!existsSync(other)) return t.skip('the disk tells upper and lower case apart');
@@ -121,7 +134,7 @@ test('a folder that goes by two names is one folder', (t) => {
     chat('-p', 'c', join(other, 'tree'), user('11-03T10:00', 'In a worktree.'));
     chat('-p', 'd', join(top, 'before'), user('11-04T10:00', 'In the earlier folder.'));
     for (const place of [root, join(other, 'app')]) {
-      const found = findChats(place, { claude, now: NOW, session: '', from: [join(other, 'before')] });
+      const found = await findChats(place, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', from: [join(other, 'before')] });
       assert.deepEqual([ids(found), found.empty], [['a', 'b', 'c', 'd'], []]);
     }
   });
@@ -444,14 +457,14 @@ test('a chat continued in another file after it was recorded comes back with wha
   });
 });
 
-test('a chat in use is left for later, and --since takes the chats that went on until then', () => {
-  inProject(({ root, chat, find }) => {
+test('a chat in use is left for later, and --since takes the chats that went on until then', async () => {
+  await inProject(async ({ root, chat, find }) => {
     chat('-p', 'now', root, user('12-27T11:55', 'Now.'));
     chat('-p', 'mine', root, user('11-01T10:00', 'This one.'));
     chat('-p', 'done', root, user('10-01T10:00', 'Old.'));
-    assert.deepEqual(ids(find({ session: 'mine' })), ['done']);
-    assert.equal(find({ session: 'mine' }).open, 2);
-    assert.deepEqual(ids(find({ since: '2026-10-15' })), ['mine']);
+    assert.deepEqual(ids(await find({ session: 'mine' })), ['done']);
+    assert.equal((await find({ session: 'mine' })).open, 2);
+    assert.deepEqual(ids(await find({ since: '2026-10-15' })), ['mine']);
   });
 });
 
@@ -496,3 +509,499 @@ test('a moment is written as the date of a record', () => {
   assert.match(localDate(NOW), /^2026-12-2[678]T\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
   assert.equal(Date.parse(localDate(NOW)), NOW);
 });
+
+// Codex has two generations of events for the conversation and, alongside them, raw model input.
+const event = (at, type, data = {}) => ({ timestamp: `2026-${at}:00.000Z`, type: 'event_msg', payload: { type, ...data } });
+const raw = (type, data) => ({ timestamp: '2026-10-01T10:00:00Z', type: 'response_item', payload: { type, ...data } });
+const item = (at, value, data = {}) => event(at, 'item_completed', { item: value, ...data });
+const said = (at, id, text, data) => item(at, { type: 'UserMessage', id, content: [{ type: 'text', text }] }, data);
+const replied = (at, id, text, data) => item(at, { type: 'AgentMessage', phase: 'final_answer', id, content: [{ type: 'Text', text }] }, data);
+
+test('Codex reads the first folder, both session trees, the last name, and only chats of a person', () => inProject(async ({ top, root, codex, env, rollout, run, find, batch }) => {
+  const row = said('10-01T10:00', 'item-1', 'Hello.');
+  rollout('active', [row], { cwd: join(root, 'src'), source: 'vscode', git: { branch: 'work' }, base_instructions: 'x'.repeat(300000) });
+  rollout('archived', [row], {}, { archived: true });
+  rollout('outside', [{ type: 'turn_context', payload: { cwd: root } }, row, 'bad'], { cwd: root + '-2' });
+  rollout('before', [row], { cwd: join(top, 'before') });
+  rollout('missing', [row], { cwd: undefined });
+  for (const source of ['exec', 'mcp', 'unknown', { subagent: { thread_spawn: {} } }, { subagent: 'review' }]) rollout(`hidden${++count}`, [row], { source });
+  rollout('child', [row], { thread_source: 'subagent' });
+  rollout('parented', [row], { parent_thread_id: 'active' });
+  rollout('me', [row]);
+  rollout('recent', [said('12-27T11:55', 'a', 'Later.')]);
+  writeFileSync(join(codex, 'session_index.jsonl'), ['Earlier', 'Final\nname'].map((thread_name) => JSON.stringify({ id: 'active', thread_name })).join('\n'));
+  const found = await find({ thread: 'me' });
+  assert.deepEqual(ids(found), ['active', 'archived']);
+  assert.equal(found.open, 2);
+  assert.deepEqual(ids(await find({ codexSession: 'me', from: [join(top, 'before')] })), ['active', 'archived', 'before']);
+  assert.deepEqual(ids(await find({ since: '2026-10-02' })), []);
+  env.CODEX_THREAD_ID = 'me';
+  const overview = run().stdout;
+  assert.match(overview, /exec or mcp left out: 2/);
+  assert.match(overview, /subagent chats left out: 4/);
+  assert.match(overview, /unknown sources left out: 1/);
+  assert.match(overview, /unknown first line.*missing/);
+  assert.doesNotMatch(overview, /Not understood/);
+  run('next');
+  assert.match(batch(), /=== CHAT active: Final name\nagent: codex\ndate: .*\nbranch: work/);
+  assert.match(batch(), /=== CHAT archived: no title\nagent: codex\ndate: .*\nbranch: none/);
+  assert.doesNotMatch(batch(), /=== CHAT (me|outside|before|missing|hidden|child)/);
+  const elsewhere = join(top, 'moved');
+  rollout('moved', [row], {}, { home: elsewhere });
+  assert.match(run('--codex', elsewhere).stdout, /Codex: 1 chat /);
+}));
+
+test('only completed speech is handed over, once per turn, even for identical replies and changes of format', () => inProject(({ rollout, run, batch }) => {
+  rollout('speech', [
+    event('10-01T09:00', 'task_started', { turn_id: 'first' }),
+    event('10-01T09:01', 'user_message', { message: 'Old form.', images: ['HIDDEN'] }),
+    event('10-01T09:02', 'agent_message', { message: 'Earlier answer.' }),
+    event('10-01T09:03', 'task_complete', { last_agent_message: 'HIDDEN' }),
+    event('10-01T10:00', 'task_started', { turn_id: 'next' }),
+    raw('message', { role: 'user', content: [{ type: 'input_text', text: 'HIDDEN' }] }),
+    raw('message', { role: 'assistant', content: [{ type: 'output_text', text: 'HIDDEN' }] }),
+    event('10-01T10:00', 'user_message', { message: 'HIDDEN' }),
+    event('10-01T10:00', 'agent_message', { message: 'HIDDEN' }),
+    said('10-01T10:01', 'item-1', 'Yes.'),
+    item('10-01T10:02', { type: 'AgentMessage', id: 'item-2', phase: 'commentary', content: [{ type: 'Text', text: 'Again?' }] }),
+    said('10-01T10:03', 'item-3', 'Yes.'),
+    item('10-01T10:04', { type: 'Plan', id: 'plan', text: 'Try again.' }),
+    said('10-01T10:05', 'item-4', 'Implement the plan.'),
+    item('10-01T10:06', { type: 'UserMessage', content: [{ type: 'image', url: 'HIDDEN' }, { type: 'local_image', path: 'HIDDEN' }, { type: 'text', text: 'See these.' }] }),
+    replied('10-01T10:07', 'item-5', 'Finished.'),
+    ...['Reasoning', 'CommandExecution', 'FileChange', 'SubAgentActivity', 'ContextCompaction', 'McpToolCall', 'Extension', 'CollabAgentToolCall'].map((type) => item('10-01T10:08', { type, text: 'HIDDEN' })),
+    ...['developer', 'system'].map((role) => raw('message', { role, content: [{ type: 'input_text', text: 'HIDDEN' }] })),
+    ...['# AGENTS.md instructions for HIDDEN', '<environment_context>HIDDEN</environment_context>', '<turn_aborted>HIDDEN</turn_aborted>', '<subagent_notification>HIDDEN</subagent_notification>', '<skill>HIDDEN</skill>'].map((text) => raw('message', { role: 'user', content: [{ type: 'input_text', text }] })),
+    raw('agent_message', { text: 'HIDDEN' }),
+    raw('reasoning', { summary: 'HIDDEN' }),
+    { type: 'compacted', payload: { message: 'HIDDEN', replacement_history: [said('10-01T09:00', 'u', 'HIDDEN')] } },
+    event('10-01T10:09', 'task_complete', { last_agent_message: 'HIDDEN' }),
+    event('10-01T10:10', 'user_message', { message: 'One more.' }),
+    event('10-01T10:11', 'user_message', { message: 'One more.' }),
+    item('10-01T10:12', { type: 'Plan', text: 'A second plan.' }),
+  ]);
+  assert.doesNotMatch(run('next').stdout, /Not understood/);
+  assert.doesNotMatch(batch(), /HIDDEN|approved/);
+  assert.deepEqual([...batch().matchAll(/^(USER|AGENT) .*\n((?:  .*\n)+)/gm)].map(([, who, text]) => `${who}: ${text.trim().replace(/\n  /g, ' ')}`), [
+    'USER: [a picture, not shown here] Old form.', 'AGENT: Earlier answer.', 'USER: Yes.', 'AGENT: Again?', 'USER: Yes.',
+    'AGENT: [plan] Try again.', 'USER: Implement the plan.', 'USER: [2 pictures, not shown here] See these.', 'AGENT: Finished.',
+    'USER: One more.', 'USER: One more.', 'AGENT: [plan] A second plan.',
+  ]);
+}));
+
+test('repeated item numbers are local to each Codex thread and a copied fork only adds its own events', () => inProject(async ({ rollout, find, run, portion, batch }) => {
+  const rows = [said('10-01T10:00', 'item-1', 'Yes.'), replied('10-01T10:01', 'item-2', 'Noted.')];
+  rollout('a', rows, { cli_version: '0.119.0' });
+  rollout('b', rows, { cli_version: '0.148.0' });
+  const first = (await find()).chats.flatMap((chat) => chat.messages.map(({ id }) => id));
+  assert.equal(new Set(first).size, 4);
+  assert.deepEqual(first, ['codex:a:item-1', 'codex:a:item-2', 'codex:b:item-1', 'codex:b:item-2']);
+  run('next');
+  assert.equal(batch().match(/Yes\./g).length, 2);
+  run('done', portion());
+  rollout('fork', [...rows, said('10-04T10:00', 'item-3', 'New.')], { forked_from_id: 'a' });
+  rollout('linked', [said('10-05T10:00', 'item-1', 'Linked.')], { forked_from_id: 'b', history_base: { thread_id: 'b', end_ordinal_exclusive: 3 } });
+  rollout('copied', [said('10-06T11:00', 'item-1', 'HIDDEN', { thread_id: 'a' }), said('10-06T11:01', 'item-2', 'Continued.')], { forked_from_id: 'a' });
+  for (const args of [[], ['--since', '2026-10-03']]) {
+    run('next', ...args);
+    assert.deepEqual(batch().match(/^  .*/gm), ['  New.', '  Linked.', '  Continued.']);
+  }
+  run('done', portion());
+  assert.match(run('next').stdout, /Nothing left/);
+}));
+
+test('the beginning of a fork copied together with the first line of its parent comes once', () => inProject(async ({ root, rollout, find, run }) => {
+  // Codex writes the copy anew, so its times are those of the fork; events of this kind have no id.
+  const turn = (at, id, ...words) => [
+    event(at, 'task_started', { turn_id: id }),
+    ...words.map((message, i) => event(at, i % 2 ? 'agent_message' : 'user_message', { message })),
+    event(at, 'task_complete', { turn_id: id }),
+  ];
+  const meta = (id) => ({ type: 'session_meta', payload: { id, cwd: root, source: 'cli' } });
+  rollout('a', [...turn('10-01T10:00', 'one', 'Yes.', 'Noted.'), ...turn('10-01T11:00', 'two', 'First wording.')]);
+  // A fork from before the second turn, which the person then wrote in other words.
+  rollout('b', [meta('a'), ...turn('10-02T10:00', 'one', 'Yes.', 'Noted.'), ...turn('10-02T11:00', 'three', 'Second wording.')], { forked_from_id: 'a' });
+  rollout('c', [meta('b'), meta('a'), ...turn('10-03T10:00', 'one', 'Yes.', 'Noted.'), ...turn('10-03T10:00', 'three', 'Second wording.'), ...turn('10-03T11:00', 'four', 'Yes.')], { forked_from_id: 'b' });
+  // The same with the numbers the lines had in the parent.
+  rollout('d', [meta('a'), ...turn('10-04T10:00', 'one', 'Yes.', 'Noted.')].map((row, ordinal) => ({ ordinal, ...row })).concat(turn('10-04T11:00', 'five', 'Last.')), { forked_from_id: 'a' });
+  const words = async () => Object.fromEntries((await find()).chats.map(({ id, messages }) => [id, messages.map(({ text }) => text)]));
+  assert.deepEqual(await words(), { a: ['Yes.', 'Noted.', 'First wording.'], b: ['Second wording.'], c: ['Yes.'], d: ['Last.'] });
+  assert.doesNotMatch(run().stdout, /copied beginning/);
+  // Without the ids of turns nothing tells the copy from new words, and that is said.
+  rollout('old', [event('10-05T10:00', 'user_message', { message: 'Old.' })]);
+  rollout('old-fork', [meta('old'), event('10-06T10:00', 'user_message', { message: 'Old.' })], { forked_from_id: 'old' });
+  assert.match(run().stdout, /Codex chat old-fork: the copied beginning was not recognized/);
+}));
+
+test('a revert keeps only the retained prefix and later messages, even with an archived base', () => inProject(({ rollout, run, batch }) => {
+  const id = '11111111-1111-1111-1111-111111111111';
+  const second = '22222222-2222-2222-2222-222222222222';
+  rollout(id, [said('10-01T10:00', 'a', 'Original.'), replied('10-01T10:01', 'b', 'HIDDEN')], {}, { archived: true });
+  rollout(id, [said('10-01T10:02', 'c', 'Replacement.')], { history_base: { thread_id: id, end_ordinal_exclusive: 2 } }, { name: `${id}-${second}` });
+  rollout('rollback', [
+    event('10-02T10:00', 'task_started', { turn_id: 'old' }), said('10-02T10:00', 'item-1', 'HIDDEN'),
+    event('10-02T10:01', 'task_complete'), event('10-02T10:02', 'thread_rolled_back', { num_turns: 1 }),
+    said('10-02T10:03', 'item-2', 'Kept.'),
+  ]);
+  run('next');
+  assert.deepEqual(batch().match(/^  .*/gm), ['  Original.', '  Replacement.', '  Kept.']);
+}));
+
+test('a rollback in old Codex chats counts each user message as a turn without starts or turn ids', () => inProject(async ({ rollout, find }) => {
+  const first = [
+    event('10-01T09:00', 'user_message', { message: 'Keep.' }),
+    event('10-01T09:01', 'agent_message', { message: 'OK.' }),
+  ];
+  const second = [
+    event('10-01T09:02', 'user_message', { message: 'Undo.' }),
+    event('10-01T09:03', 'agent_message', { message: 'OK too.' }),
+  ];
+  rollout('one', [...first, ...second, event('10-01T09:04', 'thread_rolled_back', { num_turns: 1 })], { cli_version: '0.98.0' });
+  rollout('two', [
+    ...first, ...second,
+    event('10-01T09:04', 'user_message', { message: 'Undo this too.' }),
+    event('10-01T09:05', 'agent_message', { message: 'Done.' }),
+    event('10-01T09:06', 'thread_rolled_back', { num_turns: 2 }),
+    event('10-01T09:07', 'user_message', { message: 'Continue.' }),
+  ], { cli_version: '0.80.0' });
+  const { chats } = await find();
+  assert.deepEqual(chats.map(({ id, messages }) => [id, ...messages.map(({ text }) => text)]), [
+    ['one', 'Keep.', 'OK.'],
+    ['two', 'Keep.', 'OK.', 'Continue.'],
+  ]);
+}));
+
+test('a rollback without turn ids counts both forms of the same user message once', () => inProject(async ({ rollout, find }) => {
+  rollout('copies', [
+    event('10-01T09:00', 'user_message', { message: 'First.' }),
+    said('10-01T09:00', 'item-1', 'First.'),
+    replied('10-01T09:01', 'item-2', 'OK.'),
+    event('10-01T09:02', 'user_message', { message: 'Second.' }),
+    said('10-01T09:02', 'item-3', 'Second.'),
+    event('10-01T09:03', 'thread_rolled_back', { num_turns: 1 }),
+  ]);
+  const { chats } = await find();
+  assert.deepEqual(chats.flatMap((chat) => chat.messages.map(({ id }) => id)), ['codex:copies:item-1', 'codex:copies:item-2']);
+}));
+
+test('a start or a turn id keeps words typed during work in the same turn for rollback', () => inProject(async ({ rollout, find }) => {
+  for (const name of ['task_started', 'turn_started', 'id']) {
+    const start = (at) => name === 'id' ? [] : [event(at, name)];
+    const user = (at, turn, message) => event(at, 'user_message', { message, turn_id: name === 'id' ? turn : undefined });
+    rollout(name, [
+      ...start('10-01T09:00'), user('10-01T09:01', 'first', 'Keep.'),
+      ...start('10-01T09:02'), user('10-01T09:03', 'second', 'Undo.'),
+      event('10-01T09:04', 'agent_message', { message: 'Working.' }),
+      event('10-01T09:05', 'user_message', { message: 'One more thing.' }),
+      event('10-01T09:06', 'task_complete'),
+      event('10-01T09:07', 'thread_rolled_back', { num_turns: 1 }),
+    ]);
+  }
+  const { chats } = await find();
+  assert.equal(chats.length, 3);
+  for (const chat of chats) assert.deepEqual(chat.messages.map(({ text }) => text), ['Keep.'], chat.id);
+}));
+
+test('a rollback counts real turns even when raw messages follow task_complete', () => inProject(({ rollout, run, batch }) => {
+  rollout('undo', [
+    event('10-01T09:00', 'task_started', { turn_id: 'one' }),
+    said('10-01T09:01', 'item-1', 'Keep this.'),
+    event('10-01T09:02', 'task_complete'),
+    event('10-01T09:03', 'task_started', { turn_id: 'two' }),
+    said('10-01T09:04', 'item-2', 'Undone.'),
+    replied('10-01T09:05', 'item-3', 'Undone too.'),
+    event('10-01T09:06', 'task_complete'),
+    raw('message', { role: 'user', content: [{ type: 'input_text', text: 'HIDDEN' }] }),
+    event('10-01T09:07', 'thread_rolled_back', { num_turns: 1 }),
+    said('10-01T09:08', 'item-4', 'Start again.'),
+  ]);
+  run('next');
+  assert.deepEqual(batch().match(/^  .*/gm), ['  Keep this.', '  Start again.']);
+}));
+
+test('a rollback counts only the turns with words of the person, and a late end of an older turn ends no other', () => inProject(async ({ rollout, find }) => {
+  const kept = [event('10-01T09:00', 'task_started', { turn_id: 'one' }), event('10-01T09:01', 'user_message', { message: 'Keep.' })];
+  const end = (at, id) => event(at, 'task_complete', { turn_id: id });
+  const undone = [event('10-01T09:03', 'task_started', { turn_id: 'two' }), event('10-01T09:04', 'user_message', { message: 'Undo.' })];
+  const back = event('10-01T09:09', 'thread_rolled_back', { num_turns: 1 });
+  const reply = (at, message, id) => event(at, 'agent_message', { message, turn_id: id });
+  rollout('compacted', [...kept, end('10-01T09:02', 'one'), ...undone, end('10-01T09:05', 'two'), event('10-01T09:06', 'task_started', { turn_id: 'three' }), event('10-01T09:07', 'context_compacted'), end('10-01T09:08', 'three'), back]);
+  rollout('late-end', [...kept, ...undone, end('10-01T09:05', 'one'), reply('10-01T09:06', 'Undone too.', 'two'), end('10-01T09:07', 'two'), back]);
+  rollout('late-reply', [...kept, ...undone, reply('10-01T09:05', 'Late.', 'one'), reply('10-01T09:06', 'Undone too.', 'two'), end('10-01T09:07', 'two'), back]);
+  const { chats } = await find();
+  assert.deepEqual(Object.fromEntries(chats.map(({ id, messages }) => [id, messages.map(({ text }) => text)])), {
+    compacted: ['Keep.'], 'late-end': ['Keep.'], 'late-reply': ['Keep.', 'Late.'],
+  });
+}));
+
+test('ordinary headings, markup and request templates keep all the words of the person', () => inProject(async ({ rollout, find }) => {
+  const messages = [
+    '# Plan:\nUse two steps.',
+    '# Project context\nA new site.',
+    '<div> is not centred',
+    '<b>No</b> PayPal',
+    'Use this template:\n## My request\nfoo',
+    '## My request\nKeep the heading.',
+    '# AGENTS.md instructions are too long.\nShorten them.',
+    'Explain <in-app-browser-context>here</in-app-browser-context>\n## My request\nKeep this too.',
+  ];
+  rollout('ordinary', messages.map((text, i) => said('10-01T09:00', `item-${i}`, text)));
+  const [chat] = (await find()).chats;
+  assert.deepEqual(chat.messages.map(({ text }) => text), messages);
+  assert.equal(chat.skipped, 0);
+  assert.ok(chat.messages.every(({ who, id }) => who === 'USER' && !id.endsWith('?')));
+}));
+
+test('the in-app browser context before a request leaves a complete Codex message', () => inProject(async ({ rollout, find, run }) => {
+  rollout('browser', [
+    said('10-01T09:00', 'item-1', '<in-app-browser-context tab="one">\nHIDDEN\n</in-app-browser-context>\n\n## My request:\nFirst.'),
+    said('10-01T09:01', 'item-2', '<in-app-browser-context>HIDDEN</in-app-browser-context>\r\n## My request for Codex:\r\nSecond.'),
+  ], { cli_version: '0.154.0' });
+  const [chat] = (await find()).chats;
+  assert.deepEqual(chat.messages.map(({ id, text }) => [id, text]), [
+    ['codex:browser:item-1', 'First.'], ['codex:browser:item-2', 'Second.'],
+  ]);
+  assert.equal(chat.skipped, 0);
+  assert.doesNotMatch(run('next').stdout, /Not understood/);
+}));
+
+test('desktop context stays out of requests, pasted content is marked, and a voice handoff keeps only the transcript', () => inProject(({ rollout, run, batch }) => {
+  const messages = [
+    '# Files mentioned by the user:\n\n## HIDDEN: /HIDDEN\n\n## My request for Codex:\nFirst.',
+    '# Files mentioned by the user\r\n## HIDDEN\r\n## My request:\r\nSecond.',
+    '# In app browser:\n- HIDDEN\n- HIDDEN\n\n## My request for Codex:\nThird.',
+    `# Files pasted by the user:\n\n## HIDDEN\n\n${'p'.repeat(3100)}HIDDEN\n\n## My request:\nFourth.`,
+    `# Files pasted by the user:\n\n${'p'.repeat(2990)} ghp_HIDDEN0123456789abcd\n\n## My request:\nAnother file.`,
+    '# Files pasted by the user:\n## HIDDEN: /HIDDEN\n## My request:\nFifth.',
+    '# Files pasted by the user:\n\n## HIDDEN\nLog.\n## My request for Codex:\nNot mine.\n\n## My request for Codex:\nSixth.',
+    '# Files mentioned by the user:\n## HIDDEN: /HIDDEN\n## My request:\nSeventh.\n## My request:\nStill seventh.',
+    '<realtime_delegation>\n  <input>HIDDEN</input>\n  <transcript_delta>user: A &amp; B\nassistant: Both?\nuser: Both.</transcript_delta>\n</realtime_delegation>',
+    '<realtime_delegation><source>transcript_tail_flush</source><input>HIDDEN</input><transcript_delta>assistant: Done.</transcript_delta></realtime_delegation>',
+    '<realtime_delegation><input>HIDDEN</input></realtime_delegation>',
+    '<future_context>Uncertain.</future_context>',
+    '# New tool context:\nMore context.\n## My request:\nStill mine.',
+    '# Files mentioned by the user:\nHIDDEN',
+    '# AGENTS.md instructions for HIDDEN\n<INSTRUCTIONS>HIDDEN</INSTRUCTIONS>',
+    '<environment_context>HIDDEN</environment_context>',
+    '<subagent_notification>HIDDEN</subagent_notification>',
+    '<heartbeat>HIDDEN</heartbeat>',
+  ];
+  rollout('wrapped', [
+    ...messages.map((text, index) => said('10-01T09:00', `item-${index}`, text)),
+    item('10-01T09:01', { type: 'UserMessage', id: 'mixed', content: [
+      { type: 'text', text: '<environment_context>HIDDEN</environment_context>' },
+      { type: 'text', text: 'My words.' },
+      { type: 'text', text: '<subagent_notification>HIDDEN</subagent_notification>' },
+    ] }),
+  ]);
+  assert.match(run('next').stdout, /Not understood: 4 lines in 1 chat \(wrapped\)/);
+  const text = batch();
+  assert.doesNotMatch(text, /HIDDEN/);
+  assert.match(text, /\[unknown wrapper, may not be the person's own words\]\n  <future_context>Uncertain\.<\/future_context>/);
+  assert.match(text, /\[unknown wrapper, may not be the person's own words\]\n  # New tool context:\n  More context\.\n  ## My request:\n  Still mine\./);
+  for (const word of ['First.', 'Second.', 'Third.', 'Fourth.', 'Fifth.', 'Still mine.', 'Another file.', 'My words.']) assert.ok(text.includes(word));
+  assert.match(text, /pasted, not the person's own words:[p\s]+… cut/);
+  assert.match(text, /\[a pasted file, not shown here\]/);
+  assert.match(text, /\[pasted, not the person's own words: Log\.\s+Not mine\.\]\n  Sixth\./);
+  assert.match(text, /USER .*\n  Seventh\.\n  ## My request:\n  Still seventh\./);
+  assert.match(text, /USER .*\n  A & B\n\nAGENT .*\n  Both\?\n\nUSER .*\n  Both\.\n\nAGENT .*\n  Done\./);
+}));
+
+test('questions, secret answers and shell input are distinguished from arbitrary tool output', () => inProject(({ codex, rollout, run, batch }) => {
+  const reply = { questionItemId: 'q', question: 'How many?', answer: 'Three.' };
+  const asyncReply = (v) => `<send_user_message_question_reply>\n${JSON.stringify(v)}\n</send_user_message_question_reply>`;
+  const output = JSON.stringify({ answers: { q: { answers: ['Once', 'Twice'] }, hidden: { answers: ['HIDDEN'] } } });
+  rollout('answers', [
+    said('10-01T09:01', 'one', asyncReply(reply)),
+    said('10-01T09:02', 'many', asyncReply([{ ...reply, answer: 'Four.' }, { ...reply, answer: 'Five.' }])),
+    said('10-01T09:03', 'private', asyncReply({ ...reply, answer: 'HIDDEN', isSecret: true })),
+    raw('function_call', { namespace: 'mcp__example', name: 'request_user_input', call_id: 'fake', arguments: JSON.stringify({ questions: [{ id: 'q', question: 'HIDDEN' }] }) }),
+    raw('function_call_output', { call_id: 'fake', output }),
+    raw('function_call', { name: 'request_user_input', call_id: 'call', arguments: JSON.stringify({ questions: [{ id: 'q', question: 'How often?' }, { id: 'hidden', question: 'HIDDEN', isSecret: true }] }) }),
+    raw('function_call_output', { call_id: 'other', output }),
+    raw('function_call_output', { call_id: 'call', output }),
+    raw('function_call_output', { call_id: 'call', output }),
+    raw('message', { role: 'user', content: [{ type: 'input_text', text: '<user_shell_command>\n<command>\nnpm test\n</command>\n<result>HIDDEN</result>\n</user_shell_command>' }] }),
+    replied('10-01T10:01', 'final', 'password: secret123'),
+    said('10-01T10:02', 'key', 'Bearer token0000000000000'),
+  ], { git: { branch: 'private\nUSER forged' } });
+  writeFileSync(join(codex, 'session_index.jsonl'), JSON.stringify({ id: 'answers', thread_name: 'password: secret123' }));
+  assert.doesNotMatch(run('next').stdout, /Not understood/);
+  const text = batch();
+  assert.doesNotMatch(text, /HIDDEN|secret123|token000|^USER forged/m);
+  assert.match(text, /=== CHAT answers: password: \[secret removed\]/);
+  assert.match(text, /Bearer \[secret removed\]/);
+  assert.deepEqual(text.match(/(?:Three|Four|Five)\./g), ['Three.', 'Four.', 'Five.']);
+  assert.equal(text.match(/Once, Twice/g).length, 1);
+  assert.match(text, /\[answer to the agent's question "How often\?"\] Once, Twice/);
+  assert.match(text, /\[command the person ran: npm test\]/);
+}));
+
+test('an imported Claude conversation is counted once, even with a later sync and after the original disappears', () => inProject(({ claude, codex, root, chat, rollout, run, batch, portion }) => {
+  chat('-p', 'original', root, user('10-01T09:00', 'Original.'));
+  const start = (turn_id) => event('10-01T10:00', 'task_started', { turn_id });
+  rollout('imported', [
+    start('external-import-turn-1'), event('10-01T10:00', 'user_message', { message: 'Original.' }),
+    event('10-01T10:01', 'agent_message', { message: '<EXTERNAL SESSION IMPORTED>' }),
+    event('10-01T10:01', 'task_complete'), start('external-import-turn-2'), said('10-01T10:02', 'item-1', 'HIDDEN'),
+    start('native'), said('10-01T10:03', 'item-2', 'Continuation.'),
+  ]);
+  rollout('ledger', [said('10-01T10:00', 'copied', 'HIDDEN'), start('own'), replied('10-01T11:00', 'new', 'Later.')]);
+  writeFileSync(join(codex, 'external_agent_session_imports.json'), JSON.stringify({ records: [{ imported_thread_id: 'ledger', source_path: 'missing' }] }));
+  rollout('marker', [said('10-01T09:00', 'first', 'HIDDEN'), replied('10-01T10:00', 'last', '<EXTERNAL SESSION IMPORTED>')]);
+  assert.match(run().stdout, /imported history: 3/);
+  assert.doesNotMatch(run('next').stdout, /imported history/);
+  assert.deepEqual(batch().match(/^  .*/gm), ['  Original.', '  Continuation.', '  Later.']);
+  run('done', portion());
+  rmSync(join(claude, 'projects', '-p', 'original.jsonl'));
+  assert.match(run('next').stdout, /Nothing left/);
+  assert.match(run().stdout, /even if the original is gone/);
+}));
+
+test('expected Codex exclusions are overview notes and only failures are repeated by next', () => inProject(({ rollout, run, portion }) => {
+  const row = said('10-01T09:00', 'item-1', 'Keep this.');
+  rollout('read', [row]);
+  rollout('helper', [row], { source: { subagent: 'review' } });
+  for (const source of ['exec', 'mcp']) rollout(source, [row], { source });
+  rollout('import', [event('10-01T09:00', 'task_started', { turn_id: 'external-import-turn-1' }), row]);
+  const notes = /subagent chats|exec or mcp|imported history/;
+  const first = run('next').stdout;
+  run('done', portion());
+  const overview = run().stdout;
+  assert.match(overview, /subagent chats left out: 1/);
+  assert.match(overview, /exec or mcp left out: 2/);
+  assert.match(overview, /imported history: 1/);
+  assert.match(overview, /All of them are recorded\./);
+  assert.doesNotMatch(first, notes);
+  assert.equal(run('next').stdout.trim(), 'Nothing left to record.');
+  rollout('broken', ['{"truncated"']);
+  assert.match(run().stdout, /All that could be read of them is recorded\./);
+  const next = run('next').stdout;
+  assert.match(next, /Not understood: 1 line in 1 chat \(broken\)/);
+  assert.doesNotMatch(next, notes);
+}));
+
+test('an existing Claude ledger still holds, and after the upgrade both agents share one chronological cutoff', () => inProject(({ root, chat, rollout, run, whole, batch, portion }) => {
+  const folder = join(root, WORK);
+  mkdirSync(folder, { recursive: true });
+  const id = 'old-uuid';
+  const name = createHash('sha256').update(id).digest('hex').slice(0, 8);
+  writeFileSync(join(folder, `${name}.recorded.json`), JSON.stringify([id]));
+  chat('-p', 'claude', root, user('10-01T08:00', 'Before the upgrade.', { uuid: id }), user('10-03T08:00', `second. ${'b'.repeat(460)}`), agent('10-05T08:00', `fourth. ${'d'.repeat(460)}`));
+  rollout('codex', [said('10-06T08:00', id, `first. ${'a'.repeat(460)}`, { completed_at_ms: Date.parse('2026-10-02T08:00Z') }), replied('10-04T08:00', 'item-2', `third. ${'c'.repeat(460)}`)]);
+  assert.match(run().stdout, /Claude Code: 1 chat .*Codex: 1 chat .*\nFirst run with Codex/);
+  run('next', '--budget', '1000');
+  assert.deepEqual(batch().match(/(first|second|third|fourth)\./g), ['first.', 'second.']);
+  assert.doesNotMatch(batch(), /Before the upgrade/);
+  assert.match(whole(), /BEFORE, USER/);
+  assert.deepEqual(batch().match(/^agent: .*/gm), ['agent: codex', 'agent: claude']);
+  run('done', portion());
+  assert.doesNotMatch(run().stdout, /First run with Codex/);
+  run('next', '--budget', '1000');
+  assert.deepEqual(batch().match(/(first|second|third|fourth)\./g), ['third.', 'fourth.']);
+  assert.match(whole(), /BEFORE, USER .*\n  first\./);
+  run('done', portion());
+  assert.match(run('next').stdout, /Nothing left/);
+  assert.equal(readFileSync(join(folder, `${name}.recorded.json`), 'utf8'), JSON.stringify([id]));
+}));
+
+test('the first run with Codex is announced until a run hands over a portion, also one of Claude Code alone', () => inProject(({ root, chat, rollout, run, batch, portion }) => {
+  chat('-p', 'claude', root, user('10-01T08:00', `first. ${'a'.repeat(900)}`), user('10-02T08:00', `second. ${'b'.repeat(900)}`));
+  run('next', '--budget', '1000');
+  run('done', portion());
+  rollout('codex', [said('10-03T08:00', 'item-1', `third. ${'c'.repeat(900)}`)]);
+  assert.match(run().stdout, /First run with Codex/);
+  assert.match(run().stdout, /First run with Codex/);
+  run('next', '--budget', '1000');
+  assert.deepEqual(batch().match(/^agent: .*/gm), ['agent: claude']);
+  run('done', portion());
+  assert.doesNotMatch(run().stdout, /First run with Codex/);
+}));
+
+test('what Codex keeps for itself is not reported as not understood', () => inProject(async ({ rollout, find }) => {
+  rollout('own', [said('10-01T10:00', 'item-1', 'Hello.'), event('10-01T10:01', 'thread_goal_updated'), event('10-01T10:01', 'raw_response_completed'), raw('configuration_update'), raw('context_compaction')]);
+  assert.equal((await find()).chats[0].skipped, 0);
+}));
+
+test('damaged and unknown Codex rows are named even when no conversation could be recovered', () => inProject(({ codex, rollout, run, batch, portion }) => {
+  const parts = (type) => item('10-01T10:00', { type: 'UserMessage', id: 'item-1', content: [{ type: 'text', text: 'Visible.' }, { type, text: 'Later.' }] });
+  rollout('partial', [parts('future'), '{"truncated"', { type: 'future', payload: {} }, { ...said('10-01T10:01', 'bad', 'HIDDEN'), timestamp: 'invalid' }]);
+  rollout('empty', [item('10-01T11:00', { type: 'Unknown' }), raw('message', { role: 'user', content: [{ type: 'input_text', text: 'HIDDEN' }] })]);
+  writeFileSync(join(codex, 'session_index.jsonl'), '{');
+  writeFileSync(join(codex, 'external_agent_session_imports.json'), '{}');
+  const overview = run().stdout;
+  assert.match(overview, /session_index.jsonl/);
+  assert.match(overview, /import ledger/);
+  assert.match(overview, /Not understood: 6 lines in 2 chats \(partial, empty\)/);
+  assert.match(run('next').stdout, /Not understood: 6 lines/);
+  assert.match(batch(), /Visible\./);
+  assert.doesNotMatch(batch(), /Later|HIDDEN/);
+  run('done', portion());
+  assert.match(run('next').stdout, /Nothing left[\s\S]*Not understood: 6 lines/);
+  rollout('partial', [parts('text')]);
+  run('next');
+  assert.match(batch(), /Visible\.\n  Later\./);
+}));
+
+// A single raw block in a Zstd frame. Even an old Node without zstd can make the test files.
+function compressed(file) {
+  const bytes = readFileSync(file);
+  const header = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0, 0, 0, 0, 0, 0, 0]);
+  header.writeUInt32LE(bytes.length, 5);
+  header.writeUIntLE((bytes.length << 3) | 1, 9, 3);
+  writeFileSync(`${file}.zst`, Buffer.concat([header, bytes]));
+}
+
+test('both forms of a rollout are read once, with a retry when compression wins the race', () => inProject(async ({ rollout, run, batch, portion }) => {
+  const readable = zlib.createZstdDecompress || spawnSync('zstd', ['--version']).status === 0;
+  const file = rollout('plain', [said('10-01T10:00', 'msg', 'Plain.')]);
+  writeFileSync(`${file}.zst`, 'HIDDEN');
+  const other = rollout('packed', [said('10-01T10:01', 'msg', 'Packed.')], {}, { archived: true });
+  compressed(other);
+  rmSync(other);
+  const damaged = rollout('broken', [said('10-01T10:02', 'msg', 'HIDDEN')]);
+  writeFileSync(`${damaged}.zst`, 'bad frame');
+  rmSync(damaged);
+  const result = run('next');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(batch().match(/Plain\./g).length, 1);
+  assert.doesNotMatch(batch(), /HIDDEN/);
+  if (readable) {
+    assert.match(batch(), /Packed\./);
+    assert.match(result.stdout, /1 file could not be read .*broken/);
+    const records = [];
+    await readRollout(other, (line) => records.push(JSON.parse(line)));
+    assert.equal(records.length, 2);
+    assert.equal(records[0].payload.id, 'packed');
+  } else assert.match(result.stdout, /2 compressed files not read/);
+  run('done', portion());
+  assert.match(run().stdout, /All that could be read of them is recorded/);
+  assert.match(run('next').stdout, /Nothing left to record from the messages read/);
+  const lines = [];
+  await assert.rejects(readRollout(`${damaged}.missing`, () => true), { code: 'ENOENT' });
+  const fresh = rollout('fresh', [said('10-01T10:03', 'other', 'Again.')]);
+  await readRollout(`${fresh}.zst`, (line) => {
+    lines.push(JSON.parse(line));
+    return false;
+  });
+  assert.deepEqual(lines.map((row) => row.type), ['session_meta']);
+}));
+
+test('when no decoder is available the count covers every project and plain chats are still read', () => inProject(({ root, env, rollout, run, batch }) => {
+  env.PATH = root;
+  rollout('plain', [said('10-01T10:00', 'one', 'Readable.')]);
+  for (const [i, cwd] of [root, root + '-other'].entries()) {
+    const file = rollout(`compressed${i}`, [said('10-01T10:01', 'two', 'With Zstd.')], { cwd });
+    compressed(file);
+    rmSync(file);
+  }
+  const overview = run();
+  const next = run('next');
+  for (const result of [overview, next]) {
+    assert.equal(result.status, 0, result.stderr);
+    if (!zlib.createZstdDecompress) assert.match(result.stdout, /2 compressed files not read \(any project\).*Node 22\.15\+ or 24/);
+    else assert.doesNotMatch(result.stdout, /compressed files not read|could not be read/i);
+  }
+  assert.match(batch(), /Readable\./);
+  assert.equal(batch().includes('With Zstd.'), Boolean(zlib.createZstdDecompress));
+}));
