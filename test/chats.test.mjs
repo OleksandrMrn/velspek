@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -133,9 +133,11 @@ test('a folder that goes by two names is one folder', async (t) => {
     chat('-p', 'b', join(other, 'app'), user('11-02T10:00', 'By the other name.'));
     chat('-p', 'c', join(other, 'tree'), user('11-03T10:00', 'In a worktree.'));
     chat('-p', 'd', join(top, 'before'), user('11-04T10:00', 'In the earlier folder.'));
+    // The folder the chat was started in is gone, the worktree above it is not.
+    chat('-p', 'e', join(other, 'tree', 'gone', 'deeper'), user('11-05T10:00', 'In a folder that was removed.'));
     for (const place of [root, join(other, 'app')]) {
       const found = await findChats(place, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', from: [join(other, 'before')] });
-      assert.deepEqual([ids(found), found.empty], [['a', 'b', 'c', 'd'], []]);
+      assert.deepEqual([ids(found), found.empty], [['a', 'b', 'c', 'd', 'e'], []]);
     }
   });
 });
@@ -985,6 +987,21 @@ test('both forms of a rollout are read once, with a retry when compression wins 
     return false;
   });
   assert.deepEqual(lines.map((row) => row.type), ['session_meta']);
+}));
+
+test('a rollout is closed when its reading ends, also before its end, so it can be removed or replaced', () => inProject(async ({ rollout }) => {
+  const file = rollout('long', [said('10-01T10:00', 'one', 'x'.repeat(500000))]);
+  // The system gives out the lowest free number, so the same one again means that nothing was left open.
+  const free = () => {
+    const fd = openSync(file, 'r');
+    closeSync(fd);
+    return fd;
+  };
+  const before = free();
+  for (const whole of [false, true]) {
+    await readRollout(file, () => whole);
+    assert.equal(free(), before);
+  }
 }));
 
 test('when no decoder is available the count covers every project and plain chats are still read', () => inProject(({ root, env, rollout, run, batch }) => {

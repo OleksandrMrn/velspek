@@ -43,12 +43,14 @@ Reads Claude Code and Codex together. For .jsonl.zst it uses Node's Zstd or an e
 If neither is available, use Node 22.15+ or 24.`;
 
 // The path as the system has it, links followed. `native` also gives one folder one name where it can have several: a short name on Windows, such as
-// RUNNER~1, which git writes out, or another case on a disk that ignores it.
+// RUNNER~1, which git writes out, or another case on a disk that ignores it. Of a folder that is gone the part above it that is still there counts.
 const real = (path) => {
+  const place = resolve(path);
   try {
-    return realpathSync.native(path);
+    return realpathSync.native(place);
   } catch {
-    return resolve(path);
+    const above = dirname(place);
+    return above === place ? place : join(real(above), basename(place));
   }
 };
 
@@ -139,7 +141,6 @@ export async function findChats(root, {
   const recorded = recordedIds(root);
   found.first = !recorded.size;
   function belongs(place) {
-    // A folder that is gone has no other name than the one recorded.
     const places = [place, real(place)];
     const holds = (top) => places.some((path) => within(top, path));
     found.empty = found.empty.filter((top) => !holds(top) && !holds(real(top)));

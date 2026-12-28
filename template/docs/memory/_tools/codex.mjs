@@ -78,6 +78,8 @@ export async function readRollout(file, consume, decoder = {}) {
     if (fd !== undefined) closeSync(fd);
     input?.destroy();
     stream?.destroy();
+    // The file is closed a moment later, and until then Windows lets nobody remove or replace it.
+    if (input && !input.closed) await new Promise((finish) => input.once('close', finish));
     if (child && child.exitCode === null && child.signalCode === null) child.kill();
     await exit;
   }
