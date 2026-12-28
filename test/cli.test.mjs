@@ -65,7 +65,7 @@ test('init installs the rules, both sets of skills, the docs and a manifest', ()
     assert.match(claude, /^disable-model-invocation: true$/m);
     assert.equal(codex, claude);
     assert.equal(read('.agents/skills/vel-spec/agents/openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
-    for (const path of ['docs/specs/README.md', 'docs/specs/_template/spec.md', 'docs/specs/_tools/check.mjs', 'docs/specs/_tools/README.md', 'docs/adr/_template.md', 'docs/investigations/_template/roadmap.md', 'docs/memory/README.md', 'docs/memory/_template/session.md', 'docs/memory/_tools/recall.mjs', 'docs/memory/_tools/chats.mjs', 'docs/specs/_tools/documents.mjs', '.gitignore', '.claude/settings.json']) {
+    for (const path of ['docs/specs/README.md', 'docs/specs/_template/spec.md', 'docs/specs/_tools/check.mjs', 'docs/specs/_tools/README.md', 'docs/adr/_template.md', 'docs/investigations/_template/roadmap.md', 'docs/memory/README.md', 'docs/memory/_template/session.md', 'docs/memory/_tools/recall.mjs', 'docs/memory/_tools/chats.mjs', 'docs/memory/_tools/claude.mjs', 'docs/memory/_tools/codex.mjs', 'docs/memory/_tools/chat-text.mjs', 'docs/specs/_tools/documents.mjs', '.gitignore', '.claude/settings.json']) {
       assert.ok(has(path), path);
     }
     assert.ok(!has('docs/specs/_tools/check.test.mjs'));
