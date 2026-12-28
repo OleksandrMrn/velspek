@@ -11,7 +11,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { askTools, dependencyWarning, detectTools, install, parseTools, uninstall } from '../bin/velspek.mjs';
+import { askMemory, askTools, dependencyWarning, detectTools, install, parseMemory, parseTools, uninstall } from '../bin/velspek.mjs';
 import { check } from '../template/docs/specs/_tools/check.mjs';
 
 const KIT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,7 +65,7 @@ test('init installs the rules, both sets of skills, the docs and a manifest', ()
     assert.match(claude, /^disable-model-invocation: true$/m);
     assert.equal(codex, claude);
     assert.equal(read('.agents/skills/vel-spec/agents/openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
-    for (const path of ['docs/specs/README.md', 'docs/specs/_template/spec.md', 'docs/specs/_tools/check.mjs', 'docs/specs/_tools/README.md', 'docs/adr/_template.md', 'docs/investigations/_template/roadmap.md', '.gitignore', '.claude/settings.json']) {
+    for (const path of ['docs/specs/README.md', 'docs/specs/_template/spec.md', 'docs/specs/_tools/check.mjs', 'docs/specs/_tools/README.md', 'docs/adr/_template.md', 'docs/investigations/_template/roadmap.md', 'docs/memory/README.md', 'docs/memory/_template/session.md', 'docs/memory/_tools/recall.mjs', 'docs/memory/_tools/chats.mjs', 'docs/specs/_tools/documents.mjs', '.gitignore', '.claude/settings.json']) {
       assert.ok(has(path), path);
     }
     assert.ok(!has('docs/specs/_tools/check.test.mjs'));
@@ -306,6 +306,7 @@ test('a damaged manifest stops the run before anything is touched', () => {
     'a checksum that is no text': (manifest) => JSON.stringify({ ...manifest, files: { 'docs/specs/README.md': 1 } }),
     'rules that are no list': (manifest) => JSON.stringify({ ...manifest, settings: { allow: 'all', deny: [] } }),
     'no version': (manifest) => JSON.stringify({ ...manifest, version: 'latest' }),
+    'an unknown memory mode': (manifest) => JSON.stringify({ ...manifest, memory: 'public' }),
     'pending that is no rules': (manifest) => JSON.stringify({ ...manifest, pending: true }),
     'a path above the project': (manifest) => JSON.stringify({ ...manifest, files: { ...manifest.files, '../outside.txt': sha('mine\n') } }),
     'a path through the project and out': (manifest) => JSON.stringify({ ...manifest, files: { 'docs/../../outside.txt': sha('mine\n') } }),
@@ -428,6 +429,22 @@ test('init names the documents of the project that the check does not accept', (
   inProject(({ root }) => assert.doesNotMatch(run('init', root, '--tools', 'claude').stdout, /problem/));
 });
 
+test('update names them too, since a newer check may find what an older one passed over', () => {
+  inProject(({ root, read, write }) => {
+    run('init', root, '--tools', 'claude');
+    assert.doesNotMatch(run('update', root).stdout, /problem/);
+    write('docs/specs/overview.md', '# Overview\n');
+    const done = run('update', root);
+    assert.equal(done.status, 0, done.stderr);
+    assert.match(done.stdout, /reports 1 problem\(s\)[^]*docs\/specs\/overview\.md: no front matter[^]*A newer version of the kit/);
+    // The steps after a first install are not repeated.
+    assert.doesNotMatch(done.stdout, /Next:/);
+    assert.equal(read('docs/specs/overview.md'), '# Overview\n');
+    assert.doesNotMatch(run('update', root, '--dry-run').stdout, /no front matter/);
+    assert.doesNotMatch(run('uninstall', root).stdout, /no front matter/);
+  });
+});
+
 test('agents that read one folder share the copy, and the Codex policy stays in it without Codex', () => {
   inProject(({ root, read, has }) => {
     install(root, { tools: ['codex', 'cursor', 'opencode'] });
@@ -445,7 +462,7 @@ test('agents that read one folder share the copy, and the Codex policy stays in 
   });
   inProject(({ root, read }) => {
     assert.equal(run('init', root, '--tools', 'cursor').status, 0);
-    for (const skill of ['vel-implement', 'vel-investigate', 'vel-review', 'vel-spec']) assert.equal(read(`.agents/skills/${skill}/agents/openai.yaml`), 'policy:\n  allow_implicit_invocation: false\n');
+    for (const skill of ['vel-implement', 'vel-investigate', 'vel-recall', 'vel-remember', 'vel-review', 'vel-spec']) assert.equal(read(`.agents/skills/${skill}/agents/openai.yaml`), 'policy:\n  allow_implicit_invocation: false\n');
   });
 });
 
@@ -564,7 +581,7 @@ test('a list of agents takes names, numbers and all, in the order of the kit', (
   inProject(({ root, read }) => {
     assert.equal(run('init', root, '--tools', 'all').status, 0);
     assert.deepEqual(JSON.parse(read('.velspek.json')).tools, ['claude', 'codex', 'cursor', 'opencode', 'copilot']);
-    assert.deepEqual(readdirSync(join(root, '.github/skills')).sort(), ['vel-implement', 'vel-investigate', 'vel-review', 'vel-spec']);
+    assert.deepEqual(readdirSync(join(root, '.github/skills')).sort(), ['vel-implement', 'vel-investigate', 'vel-recall', 'vel-remember', 'vel-review', 'vel-spec']);
     assert.match(run('update', root, '--only', 'opencode').stdout, /removed  \.github\/skills\/vel-spec\/SKILL\.md/);
     assert.deepEqual(JSON.parse(read('.velspek.json')).tools, ['opencode']);
   });
@@ -603,6 +620,270 @@ test('the question of init takes the marked agents on Enter and asks again after
   await assert.rejects(ask(['claude']), /no answer to the question/);
 });
 
+const noLinks = process.platform === 'win32';
+const GUARD = 'docs/memory/sessions/.gitignore';
+const COMMITTED_GUARD = 'docs/memory/.gitignore';
+const RECORD = 'docs/memory/sessions/2026-12-27-1430-note.md';
+const memoryOf = (read) => JSON.parse(read('.velspek.json')).memory;
+
+// The files git would commit in a project, as `git add -A` takes them.
+function committed(root) {
+  if (!existsSync(join(root, '.git'))) execFileSync('git', ['init', '-q'], { cwd: root });
+  execFileSync('git', ['-c', 'core.safecrlf=false', 'add', '-A'], { cwd: root });
+  return execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).split('\n');
+}
+
+test('a personal memory stays out of git and a shared one does not, and the choice is kept', () => {
+  inProject(({ root, read, write, has }) => {
+    reports(install(root), 'note     the memory is personal: git is told to leave out the records');
+    assert.equal(memoryOf(read), 'personal');
+    write(RECORD, 'mine\n');
+    // The rule for every clone is committed, the guard of this machine is not.
+    assert.ok(committed(root).includes(COMMITTED_GUARD) && !committed(root).includes(GUARD) && !committed(root).includes(RECORD));
+    assert.deepEqual(install(root), []);
+    const report = install(root, { memory: 'shared' });
+    for (const path of [GUARD, COMMITTED_GUARD]) reports(report, `removed  ${path}`);
+    reports(report, 'note     the memory is shared: the records');
+    assert.equal(memoryOf(read), 'shared');
+    assert.ok(!has(GUARD) && !has(COMMITTED_GUARD) && committed(root).includes(RECORD));
+    assert.deepEqual(install(root), []);
+    // What is in git already is not taken out by an ignore rule, so the person is told.
+    reports(install(root, { memory: 'personal' }), "git rm --cached 'docs/memory/sessions/*.md'");
+    assert.ok(committed(root).includes(RECORD));
+    execFileSync('git', ['rm', '-q', '--cached', 'docs/memory/sessions/*.md'], { cwd: root });
+    assert.ok(!committed(root).includes(RECORD));
+    assert.equal(read(RECORD), 'mine\n');
+  });
+  inProject(({ root, has }) => {
+    assert.ok(!install(root, { memory: 'shared' }).some((line) => line.includes('memory is')));
+    assert.ok(!has(GUARD) && !has(COMMITTED_GUARD));
+  });
+});
+
+test('nothing another person does in git opens the personal records of this machine', () => {
+  inProject(({ root, write, has }) => {
+    install(root);
+    write(RECORD, 'mine\n');
+    committed(root);
+    // A branch without the kit, or a pull of someone's uninstall: what is committed goes, what git does not know stays.
+    rmSync(join(root, COMMITTED_GUARD));
+    assert.ok(!committed(root).includes(RECORD) && has(GUARD));
+  });
+  inProject(({ root, read, write, has }) => {
+    install(root);
+    write(RECORD, 'mine\n');
+    committed(root);
+    // Someone made the memory shared, and this clone has pulled that.
+    const { files, ...rest } = JSON.parse(read('.velspek.json'));
+    for (const path of [GUARD, COMMITTED_GUARD]) delete files[path];
+    write('.velspek.json', JSON.stringify({ ...rest, files, memory: 'shared' }));
+    rmSync(join(root, COMMITTED_GUARD));
+    for (let runs = 0; runs < 2; runs += 1) reports(install(root), `warning  the memory is shared, but ${GUARD} keeps the records of this folder out of git: when others may read them, run "npx velspek update --memory shared"`);
+    assert.ok(has(GUARD) && !committed(root).includes(RECORD));
+    // Only the person here opens them.
+    reports(install(root, { memory: 'shared' }), 'note     the memory is shared: the records');
+    assert.ok(!has(GUARD) && committed(root).includes(RECORD));
+  });
+});
+
+test('a run says when git treats the records otherwise than the mode does', () => {
+  inProject(({ root, write }) => {
+    install(root);
+    write(RECORD, 'mine\n');
+    write(GUARD, '# mine\n');
+    // The committed file is enough here, and not on a branch that does not have it, so the run says so.
+    assert.ok(!committed(root).includes(RECORD));
+    for (let runs = 0; runs < 2; runs += 1) reports(install(root), `warning  ${GUARD} does not keep the records out of git by itself`);
+    // To git a space before the rule is a part of it, and one after it is not.
+    write(GUARD, '  *\n');
+    reports(install(root), `warning  ${GUARD} does not keep the records out of git by itself`);
+    write(GUARD, '*  \n# mine\n');
+    assert.ok(!install(root).some((line) => line.startsWith('warning')));
+    write(GUARD, '# mine\n');
+    write(COMMITTED_GUARD, '# mine\n');
+    for (let runs = 0; runs < 2; runs += 1) reports(install(root), `warning  git does not leave out the records in docs/memory/sessions, though the memory is personal`);
+    reports(uninstall(root, { dryRun: true }), 'kept     the memory records');
+    reports(uninstall(root), 'warning  git does not leave out the records');
+    install(root, { force: true });
+    assert.ok(!committed(root).includes(RECORD));
+  });
+  inProject(({ root, write }) => {
+    // The rules leave out a record as such, and not the one that is there.
+    install(root);
+    write(RECORD, 'mine\n');
+    write(GUARD, '*\n!*-note.md\n');
+    write(COMMITTED_GUARD, '# mine\n');
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    reports(install(root), 'warning  git does not leave out 1 of the records in docs/memory/sessions');
+    assert.ok(committed(root).includes(RECORD));
+    reports(install(root, { force: true }), 'warning  git has 1 of the records in docs/memory/sessions already');
+  });
+  inProject(({ root, write }) => {
+    // The records of a shared memory are in git still after an uninstall and a personal install.
+    install(root, { memory: 'shared' });
+    write(RECORD, 'ours\n');
+    committed(root);
+    uninstall(root);
+    for (let runs = 0; runs < 2; runs += 1) reports(install(root, { memory: 'personal' }), 'warning  git has 1 of the records in docs/memory/sessions already');
+    execFileSync('git', ['rm', '-q', '--cached', 'docs/memory/sessions/*.md'], { cwd: root });
+    assert.deepEqual(install(root), []);
+  });
+  inProject(({ root, read, write }) => {
+    write('.gitignore', 'docs/memory/sessions/*.md\n');
+    committed(root);
+    reports(install(root, { memory: 'shared' }), 'warning  the memory is shared, but .gitignore keeps the records of this folder out of git: change the rule there');
+    assert.equal(memoryOf(read), 'shared');
+  });
+  inProject(({ root, write }) => {
+    // A rule for some names only, and a file that is no record.
+    install(root, { memory: 'shared' });
+    write(RECORD, 'ours\n');
+    write('docs/memory/sessions/.DS_Store', 'x');
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    assert.deepEqual(install(root), []);
+    write('.gitignore', `${readFileSync(join(root, '.gitignore'), 'utf8')}docs/memory/sessions/*-note.md\n`);
+    reports(install(root), 'warning  the memory is shared, but git leaves out 1 of the records in docs/memory/sessions by a rule for some names');
+  });
+});
+
+test('a run says when the records are those of another project', { skip: noLinks }, () => {
+  inProject(({ root: other, write }) => {
+    install(other);
+    write(RECORD, 'theirs\n');
+    inProject(({ root }) => {
+      mkdirSync(join(root, 'docs/memory'), { recursive: true });
+      symlinkSync(join(other, 'docs/memory/sessions'), join(root, 'docs/memory/sessions'));
+      reports(install(root), 'warning  docs/memory/sessions leads out of the project through a symbolic link, so its records are not read');
+    });
+  });
+});
+
+test('an update of a kit without a memory makes it personal and says so once', () => {
+  inProject(({ root, read, write }) => {
+    install(root);
+    const { memory, ...before } = JSON.parse(read('.velspek.json'));
+    for (const path of Object.keys(before.files)) {
+      if (!/docs\/memory|vel-re(member|call)/.test(path)) continue;
+      rmSync(join(root, path));
+      delete before.files[path];
+    }
+    write('.velspek.json', JSON.stringify(before));
+    assert.match(run('update', root).stdout, /note     the memory is personal/);
+    assert.equal(memoryOf(read), 'personal');
+    assert.match(run('update', root).stdout, /already up to date/);
+  });
+});
+
+test('uninstall leaves the memory records, and personal ones out of git', () => {
+  inProject(({ root, read, write, has }) => {
+    install(root);
+    write(RECORD, 'mine\n');
+    // A clone that had no guard of its own yet gets it, since the committed one goes with the kit.
+    rmSync(join(root, GUARD));
+    reports(uninstall(root), `kept     the memory records in docs/memory/sessions, and ${GUARD}`);
+    assert.ok(!has(COMMITTED_GUARD));
+    assert.equal(read(RECORD), 'mine\n');
+    assert.ok(!has('docs/memory/README.md') && !committed(root).includes(RECORD));
+    // A reinstall as shared takes away what the uninstall left.
+    reports(install(root, { memory: 'shared' }), `removed  ${GUARD}`);
+    assert.ok(committed(root).includes(RECORD));
+    uninstall(root);
+    assert.ok(has(RECORD) && !has(GUARD));
+    // The text of chats that an import left is named, since nothing clears it any more.
+    install(root);
+    write('docs/memory/.import/abcdef01.md', 'private\n');
+    reports(uninstall(root), 'kept     docs/memory/.import, which /vel-remember all made and which may hold the text of your chats');
+    assert.ok(has('docs/memory/.import/abcdef01.md'));
+    rmSync(join(root, GUARD));
+    // Rules the project wrote there are its own.
+    write(GUARD, 'drafts-*\n');
+    install(root, { memory: 'shared' });
+    assert.equal(read(GUARD), 'drafts-*\n');
+    const report = install(root, { memory: 'personal' });
+    reports(report, `kept     ${GUARD} (not written by the kit`);
+    reports(report, `warning  ${GUARD} does not keep the records out of git by itself`);
+    install(root, { force: true });
+    assert.equal(read(GUARD), '*\n');
+  });
+});
+
+test('--memory names the mode on the command line', () => {
+  inProject(({ root, read }) => {
+    assert.match(run('init', root, '--tools', 'claude', '--memory', 'public').stderr, /unknown memory mode public: choose personal or shared/);
+    assert.match(run('init', root, '--tools', 'claude', '--memory').stderr, /no memory mode named/);
+    assert.deepEqual(readdirSync(root), []);
+    assert.equal(run('init', root, '--tools', 'claude', '--memory', 'shared').status, 0);
+    assert.equal(memoryOf(read), 'shared');
+    assert.match(run('uninstall', root, '--memory', 'shared').stderr, /takes no --memory/);
+    assert.match(run('update', root, '--memory', 'personal').stdout, new RegExp(`added    ${GUARD.replaceAll('.', '\\.')}`));
+    assert.equal(memoryOf(read), 'personal');
+  });
+});
+
+test('the question about the memory takes the marked mode on Enter and asks again after a wrong answer', async () => {
+  const ask = async (marked, ...lines) => {
+    const output = new PassThrough();
+    const mode = await askMemory(marked, Readable.from(lines), output);
+    return { mode, shown: output.read().toString() };
+  };
+  const first = await ask(undefined, '\n');
+  assert.equal(first.mode, 'personal');
+  assert.match(first.shown, /1\. \[x\] personal .*not in a new clone or worktree\n  2\. \[ \] shared /);
+  assert.equal((await ask('shared', '\n')).mode, 'shared');
+  const again = await ask('personal', 'both\n', '2\n');
+  assert.equal(again.mode, 'shared');
+  assert.equal(count(again.shown, 'unknown memory mode both'), 1);
+  assert.equal(parseMemory('1'), 'personal');
+  await assert.rejects(ask('personal'), /no answer to the question.*--memory <mode>/);
+});
+
+test('a check.mjs changed locally does not stop the scripts of the memory', () => {
+  inProject(({ root, read, write }) => {
+    install(root);
+    // As in an update from a version whose check.mjs shared nothing: the changed file is kept, and the new scripts come next to it.
+    write('docs/specs/_tools/check.mjs', "console.log('ok');\n");
+    for (let runs = 0; runs < 2; runs += 1) {
+      const report = install(root);
+      reports(report, 'kept     docs/specs/_tools/check.mjs (changed locally');
+      reports(report, "warning  the kit's scripts work together, and docs/specs/_tools/check.mjs is not the one of");
+    }
+    for (const script of ['recall', 'chats']) {
+      const { status, stdout } = spawnSync(process.execPath, [join(root, `docs/memory/_tools/${script}.mjs`), '--help'], { encoding: 'utf8' });
+      assert.equal(status, 0);
+      assert.match(stdout, /^Usage: /);
+    }
+    assert.equal(read('docs/specs/_tools/check.mjs'), "console.log('ok');\n");
+  });
+  inProject(({ root, write }) => {
+    write('docs/specs/_tools/documents.mjs', 'export const mine = 1;\n');
+    reports(install(root), "warning  the kit's scripts work together, and docs/specs/_tools/documents.mjs is not the one of");
+  });
+});
+
+test('init ends well when a file is where the folder of the records would be', () => {
+  inProject(({ root, write }) => {
+    write('docs/memory/sessions', 'a file\n');
+    const { status, stdout } = run('init', root, '--tools', 'claude', '--memory', 'shared');
+    assert.equal(status, 0);
+    assert.match(stdout, /docs\/memory\/sessions: is not a folder, so no record can be written there/);
+    assert.match(run('init', root, '--tools', 'claude', '--memory', 'personal').stderr, /docs\/memory\/sessions is a file, and the kit needs a folder there/);
+  });
+});
+
+test('init does not print what a private record says', () => {
+  inProject(({ root, write }) => {
+    write(RECORD, '---\ndate: 2026-12-27T14:30+02:00\nPRIVATE\ncommit: PRIVATE\ntags: PRIVATE\nsources: PRIVATE\nsupersedes: PRIVATE.md\n---\n\n## PRIVATE\n\n## PRIVATE\n\n## Facts\n\n- PRIVATE\n\n## Decisions\n\n- PRIVATE\n');
+    const { stdout } = run('init', root, '--tools', 'claude');
+    assert.match(stdout, /line 16 under 'Facts' needs a mark/);
+    assert.match(stdout, /line 3 of the front matter is not 'key: value'/);
+    assert.ok(!stdout.includes('PRIVATE'));
+  });
+});
+
+test('the settings allow the search in the memory', () => {
+  for (const rule of ['Bash(node docs/memory/_tools/recall.mjs)', 'Bash(node docs/memory/_tools/recall.mjs *)', 'Bash(git hash-object *)']) assert.ok(KIT_SETTINGS.allow.includes(rule), rule);
+});
+
 test('the kit warns when package.json lists it as a dependency, and runs all the same', () => {
   inProject(({ root, write }) => {
     assert.equal(dependencyWarning(root), null);
@@ -623,7 +904,6 @@ test('the kit warns when package.json lists it as a dependency, and runs all the
   });
 });
 
-const noLinks = process.platform === 'win32';
 
 // Runs `body` in a project where the skill folder of one agent is a link to the folder of the other, once in each direction.
 function withLinkedSkills(body) {
@@ -637,7 +917,7 @@ function withLinkedSkills(body) {
   }
 }
 
-const SKILLS = ['vel-implement', 'vel-investigate', 'vel-review', 'vel-spec'];
+const SKILLS = ['vel-implement', 'vel-investigate', 'vel-recall', 'vel-remember', 'vel-review', 'vel-spec'];
 const isLink = (root, path) => lstatSync(join(root, path)).isSymbolicLink();
 
 test('agents whose skill folders are one through a symbolic link share the files through init, update, uninstall and init again', { skip: noLinks }, () => {
