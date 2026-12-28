@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -103,6 +103,27 @@ test('the chats of other worktrees belong to the project', () => {
     git('worktree', 'add', '-q', join(top, 'tree'));
     chat('-tree', 'tree', join(top, 'tree'), user('11-01T10:00', 'In a worktree.'));
     assert.deepEqual(ids(find()), ['tree']);
+  });
+});
+
+test('a folder that goes by two names is one folder', (t) => {
+  inProject(({ top, root, claude, chat }) => {
+    // Another case stands in for the short names of Windows, where the disk ignores case.
+    const other = top.replace('kit-chats-', 'KIT-CHATS-');
+    if (!existsSync(other)) return t.skip('the disk tells upper and lower case apart');
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: root, stdio: 'ignore' });
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'one');
+    git('worktree', 'add', '-q', join(top, 'tree'));
+    mkdirSync(join(top, 'before'));
+    chat('-p', 'a', root, user('11-01T10:00', 'By its name.'));
+    chat('-p', 'b', join(other, 'app'), user('11-02T10:00', 'By the other name.'));
+    chat('-p', 'c', join(other, 'tree'), user('11-03T10:00', 'In a worktree.'));
+    chat('-p', 'd', join(top, 'before'), user('11-04T10:00', 'In the earlier folder.'));
+    for (const place of [root, join(other, 'app')]) {
+      const found = findChats(place, { claude, now: NOW, session: '', from: [join(other, 'before')] });
+      assert.deepEqual([ids(found), found.empty], [['a', 'b', 'c', 'd'], []]);
+    }
   });
 });
 

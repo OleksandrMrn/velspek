@@ -36,9 +36,11 @@ const USAGE = `Usage: node docs/memory/_tools/chats.mjs [next | done <portion>] 
   --claude <folder>   where Claude Code keeps its files (CLAUDE_CONFIG_DIR, or .claude in the home folder)
   --budget <n>        at most about n characters in a portion (150000); a longer message is handed over whole`;
 
+// The path as the system has it, links followed. `native` also gives one folder one name where it can have several: a short name on Windows, such as
+// RUNNER~1, which git writes out, or another case on a disk that ignores it.
 const real = (path) => {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return resolve(path);
   }
@@ -275,8 +277,11 @@ export function findChats(root, { from = [], claude = process.env.CLAUDE_CONFIG_
         const place = startedIn(file);
         if (!place) found.unknown += 1;
         if (!place) continue;
-        found.empty = found.empty.filter((top) => !within(top, place) && !within(real(top), place));
-        if (!folders.some((top) => within(top, place))) {
+        // A folder that is gone has no other name than the one recorded.
+        const places = [place, real(place)];
+        const holds = (top) => places.some((path) => within(top, path));
+        found.empty = found.empty.filter((top) => !holds(top) && !holds(real(top)));
+        if (!folders.some(holds)) {
           // A folder that is not there any more may be the project under an earlier name, when it was next to it, or a worktree that was removed,
           // when a folder on its path is called like the project.
           if ((dirname(place) === dirname(resolve(root)) || place.split(/[\\/]/).includes(basename(resolve(root)))) && !existsSync(place)) found.gone.set(place, (found.gone.get(place) ?? 0) + 1);
