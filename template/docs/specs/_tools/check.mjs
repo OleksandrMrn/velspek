@@ -1,89 +1,14 @@
-// Structural check of the specs, ADRs and investigations of a repository.
+// Structural check of the specs, ADRs, investigations and memory records of a repository.
 // Usage: node docs/specs/_tools/check.mjs [repository root] [--ticket <TICKET>]
 // Prints every problem and exits with 1, or prints "ok". With --ticket only the spec of that ticket is checked.
 // The rules are in docs/specs/_tools/README.md, "Check".
 
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
+import { checkFilled, checkFrontMatter, isDate, isDocument, names, read, readRecords, recordsFolderProblem, section, SESSION, text } from './documents.mjs';
 
-// A date written YYYY-MM-DD that the calendar has: not 2026-02-30.
-function isDate(value) {
-  const time = Date.parse(`${value}T00:00:00Z`);
-  return DATE.test(value) && !Number.isNaN(time) && new Date(time).toISOString().startsWith(value);
-}
-
-// The text of a file with LF line endings, whatever a checkout made of them.
-const text = (path) => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
-
-// Front matter is one unindented `key: value` per line, the value plain text up to an optional ` #` comment.
-function read(root, path, problems) {
-  if (!existsSync(join(root, path))) return void problems.push(`${path}: missing`);
-  const lines = text(join(root, path)).split('\n');
-  const end = lines.indexOf('---', 1);
-  if (lines[0] !== '---' || end < 0) return void problems.push(`${path}: no front matter between two '---' lines`);
-  const doc = { path, fields: {}, statuses: [], lines, body: lines.slice(end + 1) };
-  for (const line of lines.slice(1, end)) {
-    const match = /^([\w-]+):(.*)$/.exec(line);
-    if (!match) {
-      problems.push(`${path}: front matter line '${line}' is not 'key: value'`);
-      continue;
-    }
-    const [value, comment = ''] = match[2].split(/ #(.*)/);
-    if (/^(["']).*\1$/.test(value.trim())) problems.push(`${path}: the value of ${match[1]} is quoted; write it as plain text`);
-    if (Object.hasOwn(doc.fields, match[1])) problems.push(`${path}: front matter key ${match[1]} is given twice`);
-    doc.fields[match[1]] = value.trim();
-    if (match[1] === 'status') doc.statuses = comment.split('|').map((status) => status.trim());
-  }
-  return doc;
-}
-
-// The lines under a `## ` heading, up to the next one.
-function section(doc, heading) {
-  const start = doc.body.indexOf(heading);
-  if (start < 0) return [];
-  const rest = doc.body.slice(start + 1);
-  const next = rest.findIndex((line) => line.startsWith('## '));
-  return next < 0 ? rest : rest.slice(0, next);
-}
-
-// A document past its draft has none of its template's placeholders, such as `<statement>`, and none of its lines with `…` left unchanged.
-// Code blocks and code spans are left alone: there a `<name>` may be part of a command.
-function checkFilled(doc, template, problems) {
-  const placeholders = new Set(template.lines.flatMap((line) => line.match(/<[^<>\n]+>/g) ?? []));
-  const unfilled = new Set(template.lines.filter((line) => line.includes('…')).map((line) => line.trim()));
-  let fence = null;
-  doc.lines.forEach((line, index) => {
-    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence) {
-      if (marker?.startsWith(fence) && line.trim() === marker) fence = null;
-      return;
-    }
-    if (marker) {
-      fence = marker;
-      return;
-    }
-    const found = (line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, '').match(/<[^<>\n]+>/g) ?? []).filter((part) => placeholders.has(part));
-    if (found.length) problems.push(`${doc.path}: line ${index + 1} keeps the template's ${found.join(', ')}`);
-    else if (line.trim() && unfilled.has(line.trim())) problems.push(`${doc.path}: line ${index + 1} is the template's '${line.trim()}', not filled in`);
-  });
-}
-
-// The keys and the status of a document are the ones its template lists.
-function checkFrontMatter(doc, template, problems) {
-  const keys = (document) => Object.keys(document.fields).sort().join(', ');
-  if (keys(doc) !== keys(template)) problems.push(`${doc.path}: front matter keys ${keys(doc)}; expected ${keys(template)}`);
-  if (!template.statuses.includes(doc.fields.status)) problems.push(`${doc.path}: status '${doc.fields.status}' is not one of ${template.statuses.join(', ')}`);
-}
-
-function names(root, dir, keep) {
-  if (!existsSync(join(root, dir))) return [];
-  return readdirSync(join(root, dir), { withFileTypes: true }).filter(keep).map((entry) => entry.name).sort();
-}
-
-const isDocument = (entry) => entry.isFile() && entry.name.endsWith('.md') && !entry.name.startsWith('_') && entry.name !== 'README.md';
 const isFolder = (entry) => entry.isDirectory() && !entry.name.startsWith('_');
 
 // The requirements a task names, `R1, R3` or a range such as `R1–R3`, one by one.
@@ -260,12 +185,20 @@ function checkInvestigations(root, problems) {
   }
 }
 
+function checkMemory(root, problems) {
+  if (!read(root, SESSION, problems)) return;
+  const folder = recordsFolderProblem(root);
+  if (folder) problems.push(folder);
+  for (const record of readRecords(root).values()) problems.push(...record.problems, ...record.links);
+}
+
 export function check(root, { ticket } = {}) {
   const problems = [];
   checkSpecs(root, problems, ticket);
   if (ticket !== undefined) return problems;
   checkAdrs(root, problems);
   checkInvestigations(root, problems);
+  checkMemory(root, problems);
   return problems;
 }
 

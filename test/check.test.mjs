@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -238,6 +238,8 @@ test('--ticket checks the spec of that ticket only', () => {
     writeFileSync(join(root, SPEC), EXAMPLE);
     writeFileSync(join(root, 'docs/specs/ABC-9-other.md'), EXAMPLE.replace('ticket: ABC-123', 'ticket: ABC-9').replace('date: 2026-10-05', 'date: October'));
     writeFileSync(join(root, 'docs/adr/first.md'), adr('0001', 'accepted'));
+    mkdirSync(join(root, 'docs/memory/sessions'), { recursive: true });
+    writeFileSync(join(root, 'docs/memory/sessions/broken.md'), 'no front matter\n');
     assert.deepEqual(check(root, { ticket: 'ABC-123' }), []);
     reports(check(root, { ticket: 'ABC-9' }), 'ABC-9-other.md: an implemented spec needs approved_by and date');
     assert.equal(check(root, { ticket: 'ABC-9' }).length, 1);
@@ -253,6 +255,7 @@ test('--ticket checks the spec of that ticket only', () => {
     writeFileSync(join(root, 'docs/specs/ABC-1-broken.md'), 'no front matter\n');
     assert.deepEqual(check(root, { ticket: 'ABC-1' }), ["docs/specs/ABC-1-broken.md: no front matter between two '---' lines"]);
     reports(check(root), "docs/adr/first.md: the name must be '0001-<slug>.md'");
+    reports(check(root), 'docs/memory/sessions/broken.md: no front matter');
     const cli = (...args) => spawnSync(process.execPath, [join(KIT, 'docs/specs/_tools/check.mjs'), ...args], { encoding: 'utf8' });
     assert.equal(cli(root, '--ticket', 'ABC-123').stdout, 'ok\n');
     assert.equal(cli('--ticket', 'ABC-1', root).status, 1);
@@ -260,4 +263,126 @@ test('--ticket checks the spec of that ticket only', () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+const SESSIONS = 'docs/memory/sessions';
+const RECORD = `---
+date: 2026-12-27T14:30+02:00
+title: Payment retries
+agent: claude
+branch: main
+ticket:
+commit: a1080d9
+tags: payments, retry-policy
+sources: src/pay.ts@3f2a91c, docs/adr/0004-retries.md@77b01de
+supersedes:
+---
+
+# Payment retries
+
+## Context
+
+Why a declined payment is retried.
+
+## Facts
+
+- (verified) A payment is retried three times. Source: src/pay.ts:48.
+- (user) The client does not want PayPal.
+- (unverified) The bank counts every retry.
+
+## Decisions
+
+- Three retries, since the bank blocks the card after five. By: user.
+`;
+const NAME = '2026-12-27-1430-payment_retries.md';
+const record = (...pairs) => problems({ [`${SESSIONS}/${NAME}`]: edit(RECORD, ...pairs) });
+
+test('a memory record needs no ticket, spec or ADR', () => {
+  assert.deepEqual(record(), []);
+  assert.deepEqual(record(['branch: main', 'branch: none'], ['commit: a1080d9', 'commit: none'], [/^sources:.*$/m, 'sources:']), []);
+  assert.deepEqual(record([/\n## Facts[\s\S]*$/, '']), []);
+  assert.deepEqual(problems({ [`${SESSIONS}/${NAME}`]: RECORD.replace(/\n/g, '\r\n') }), []);
+});
+
+test('the front matter of a memory record is complete', () => {
+  reports(record(['ticket:\n', '']), 'front matter keys');
+  reports(record(['title: Payment retries', 'title:']), 'title is empty');
+  reports(record(['branch: main', 'branch:']), 'branch is empty');
+  reports(record(['commit: a1080d9', 'commit: HEAD']), 'commit must be a short sha or none');
+  reports(record(['tags: payments, retry-policy', 'tags:']), 'tags needs at least one tag');
+  reports(record(['retry-policy', 'Retry policy']), 'tag 2 must be in lower case');
+  for (const source of ['src/pay.ts', 'src/pay.ts@main', '/src/pay.ts@3f2a91c', '../pay.ts@3f2a91c', 'src\\pay.ts@3f2a91c', 'C:/pay.ts@3f2a91c']) {
+    assert.deepEqual(record(['src/pay.ts@3f2a91c', source]), [`${SESSIONS}/${NAME}: source 1 must be '<path from the root>@<hash>', as in src/pay.ts@3f2a91c`], source);
+  }
+});
+
+test('a memory record has no section with nothing in it', () => {
+  reports(record([/\n- Three[\s\S]*$/, '\n']), 'line 25 opens a section with nothing in it');
+  assert.equal(record(['Why a declined payment is retried.', '']).length, 1);
+});
+
+test('the records of another project are not checked as those of this one', { skip: process.platform === 'win32' }, () => {
+  const roots = ['a', 'b'].map(() => mkdtempSync(join(tmpdir(), 'kit-check-')));
+  try {
+    for (const root of roots) cpSync(join(KIT, 'docs'), join(root, 'docs'), { recursive: true });
+    mkdirSync(join(roots[1], SESSIONS));
+    writeFileSync(join(roots[1], SESSIONS, 'broken.md'), 'PRIVATE\n');
+    symlinkSync(join(roots[1], SESSIONS), join(roots[0], SESSIONS));
+    assert.deepEqual(check(roots[0]), [`${SESSIONS}: leads out of the project through a symbolic link, so its records are not read`]);
+    // A link to a folder of the project is no way out.
+    rmSync(join(roots[0], SESSIONS));
+    mkdirSync(join(roots[0], 'records'));
+    writeFileSync(join(roots[0], 'records', NAME), RECORD);
+    symlinkSync(join(roots[0], 'records'), join(roots[0], SESSIONS));
+    assert.deepEqual(check(roots[0]), []);
+  } finally {
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a memory record has no comments in its front matter, so a # is part of the value', () => {
+  assert.deepEqual(record(['branch: main', 'branch: #123-run'], ['ticket:', 'ticket: #45'], ['title: Payment retries', 'title: Retries for #45 again']), []);
+});
+
+test('the title of a memory record is plain text for a YAML reader too', () => {
+  for (const title of ['Invoice form: negative amounts', 'Invoice form:', '[draft] retries', '`next` and `done`', '"Retry" button', '@scope packages', '- retries', '#45 again']) {
+    reports(record(['title: Payment retries', `title: ${title}`]), "title must have no ': '");
+  }
+  for (const title of ['Retries at 14:30, src/pay.ts:12', 'Form and sheet, negative amounts', "The bank's limit", '-1 as an amount', 'vel-remember `all`']) {
+    assert.deepEqual(record(['title: Payment retries', `title: ${title}`]), []);
+  }
+});
+
+test('a memory record is named after its date and time', () => {
+  for (const date of ['2026-12-27', '2026-12-27T14:30', '2026-12-27T24:30+02:00', '2026-02-30T14:30+02:00', '']) {
+    reports(record([/^date:.*$/m, `date: ${date}`]), 'date must be like 2026-12-27T14:30+02:00');
+  }
+  reports(record(['T14:30', 'T14:31']), "the file name must be '2026-12-27-1431-<slug>.md'");
+  reports(problems({ [`${SESSIONS}/2026-12-27-1430-Payment retries.md`]: RECORD }), 'the slug in snake_case');
+});
+
+test('a memory record says where its facts and decisions come from', () => {
+  reports(record(['- (user) The', '- The']), "line 22 under 'Facts' needs a mark");
+  reports(record(['(unverified)', '(guess)']), 'needs a mark');
+  reports(record([' Source: src/pay.ts:48.', '']), "line 21 under 'Facts' is verified and needs its 'Source:");
+  reports(record([' By: user.', '']), "line 27 under 'Decisions' needs 'By:");
+  // A list written otherwise, or a second section of the same name, is no way around it.
+  reports(record(['- (verified) A', '* (verified) A']), "line 21 under 'Facts' must start with '- '");
+  reports(record(['- Three', '1. Three']), "line 27 under 'Decisions' must start with '- '");
+  reports(record([/$/, '\n## Facts\n\n- (user) More.\n']), 'line 29 gives the section of line 19 a second time');
+  assert.deepEqual(record(['PayPal.', 'PayPal.\n  Nor Stripe.\n\n  - Because of the fees.']), []);
+  reports(record(['Why a declined payment is retried.', '']), "'Context' has no text");
+  reports(problems({ [`${SESSIONS}/${NAME}`]: fixture('docs/memory/_template/session.md') }), "keeps the template's <short title>");
+});
+
+test('a memory record supersedes older records only', () => {
+  const older = '2026-11-12-1015-payment_retries.md';
+  const old = edit(RECORD, ['2026-12-27T14:30', '2026-11-12T10:15']);
+  const pair = (first, second) => problems({ [`${SESSIONS}/${older}`]: first, [`${SESSIONS}/${NAME}`]: second });
+  assert.deepEqual(pair(old, edit(RECORD, ['supersedes:', `supersedes: ${older}`])), []);
+  reports(record(['supersedes:', `supersedes: ${older}`]), 'record 1 under supersedes is not in docs/memory/sessions');
+  reports(record(['supersedes:', `supersedes: ${NAME}`]), 'record 1 under supersedes is not older');
+  reports(pair(edit(old, ['supersedes:', `supersedes: ${NAME}`]), RECORD), `${older}: record 1 under supersedes is not older`);
+  // A record that cannot be read is reported once, and not as missing.
+  assert.deepEqual(pair('broken\n', edit(RECORD, ['supersedes:', `supersedes: ${older}`])), [`${SESSIONS}/${older}: no front matter between two '---' lines`]);
 });

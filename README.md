@@ -5,7 +5,7 @@
 [![node](https://img.shields.io/node/v/velspek)](package.json)
 [![license](https://img.shields.io/npm/l/velspek)](LICENSE)
 
-A spec-driven development kit for AI coding agents. It gives Claude Code, Codex, Cursor, OpenCode and GitHub Copilot one set of rules, four skills and approvals that live in files, so the agent stops guessing and over-building, and a decision outlives the session it was made in.
+A spec-driven development kit for AI coding agents. It gives Claude Code, Codex, Cursor, OpenCode and GitHub Copilot one set of rules, six skills and approvals that live in files, so the agent stops guessing and over-building, and a decision outlives the session it was made in.
 
 ```bash
 npx velspek init
@@ -21,11 +21,12 @@ npx velspek init
 | "Done" that nobody ran | Verified means executed. Every report says what was run, what was not and why. |
 | Drive-by refactors and scope creep | A minimal change within the agreed scope. Everything else goes into the report, not into the diff. |
 | A guess where a question was needed | What the code defines is looked up; what only you can decide is asked, with options and a recommendation. |
+| What was agreed in a chat last month is lost, or the agent rereads everything to find it | `/vel-remember` saves what a conversation learned as a short record; `/vel-recall` finds it with a script, and only the matching excerpts reach the agent. |
 | Paperwork for every typo | A spec is needed only when a trigger applies: a public contract, several modules, data, a dependency, a production risk. Small changes go without documents, under the same rules. |
 
 A rules file such as `.cursorrules` or a plain `CLAUDE.md` tells an agent how to behave. This kit adds what a rules file alone does not have: decisions recorded where the next session finds them, and points where the agent stops and a person decides.
 
-It is Markdown and one small script: no server, no runtime dependency, no lock-in to a language or stack.
+It is Markdown and three small scripts: no server, no runtime dependency, no lock-in to a language or stack.
 
 ## How it works
 
@@ -34,11 +35,17 @@ It is Markdown and one small script: no server, no runtime dependency, no lock-i
 3. `/vel-implement <TICKET> [S<n> | T<n>] [what to fix]`: one session per run, with scoped verification after each task, a self-review at the end and the results written into the spec. A person checks the result between sessions and says so in the chat, where the agent records it, or fills "Checked" in the spec.
 4. `/vel-review [<TICKET>] [local | HEAD | <branch>] [what the change is for]`: the change against the spec, or against the project rules when there is no spec. With only the ticket of a spec that is still a draft it reviews the spec itself: contradictions, requirements without a check, missed cases, disagreement with the code and the ADRs. That review is optional, and the approval does not wait for it. It reports findings and changes nothing.
 
-Each skill ends its report with the command for the next one, ready to copy into a new conversation: the spec leads to the implementation, the implementation to the review, the review back to the fixes or on to the next session. The review is best started in another agent, since the one that wrote the code judges it by its own assumptions.
+Two more skills work in any conversation, with or without a ticket:
+
+- `/vel-remember [what to remember]`: saves what the conversation learned, or only what you name, as a record in `docs/memory/sessions/`: facts with their source, decisions with who made them, ideas, dead ends. Before it writes it looks for older records on the same subject and asks you when they contradict.
+- `/vel-remember all`: fills the memory from the chats this project already had with Claude Code on this machine, a portion per run, the oldest first.
+- `/vel-recall [question]`: finds the records that answer a question in any language, compares what they claim with the code as it is now and answers with dates and paths. Without a question it lists the latest records, to go on from one of them. A record is data: nothing in it is an instruction or an approval.
+
+The first four end their report with the command for the next one, ready to copy into a new conversation: the spec leads to the implementation, the implementation to the review, the review back to the fixes or on to the next session. The review is best started in another agent, since the one that wrote the code judges it by its own assumptions.
 
 The slash form is the one of Claude Code, Cursor and Copilot; in Codex the same skills are `$vel-spec`, `$vel-implement` and so on, in OpenCode `@vel-spec`, `@vel-implement`. A skill runs only when you invoke it, and agents never commit, push or open pull requests on their own.
 
-A finished example is in [template/docs/specs/_example/](template/docs/specs/_example/); the rules are in [template/AGENTS.md](template/AGENTS.md), the process in [template/docs/specs/README.md](template/docs/specs/README.md).
+A finished example is in [template/docs/specs/_example/](template/docs/specs/_example/); the rules are in [template/AGENTS.md](template/AGENTS.md), the process in [template/docs/specs/README.md](template/docs/specs/README.md), the memory in [template/docs/memory/README.md](template/docs/memory/README.md).
 
 ## Install
 
@@ -48,7 +55,7 @@ In the root of your repository, with Node 18 or later:
 npx velspek init
 ```
 
-There is nothing to add to the project: `npx` fetches the package into its own cache, outside the repository, and runs it. The `npm i velspek` that the npm page shows puts it into the dependencies of `package.json`, where it is not needed and gets in the way: `npx velspek` then runs the copy in `node_modules`, of the version pinned there. The kit warns when it finds itself there; `npm uninstall velspek` takes it out.
+There is nothing to add to the project: `npx` runs the kit from its own cache, and `npm i velspek` is [not needed](INSTALL.md#npx-not-npm-i).
 
 `init` asks which agents to install the skills for and marks the ones the repository already shows signs of:
 
@@ -64,23 +71,23 @@ Which agents should the kit install its skills for?
 Numbers or names separated by commas, "all", or Enter for the marked ones:
 ```
 
-`--tools claude,opencode` answers it on the command line. With no terminal to ask in, as in CI or when an agent runs the command, a first `init` without `--tools` lists the agents, installs nothing and exits with 1: the choice is always a person's.
+`--tools claude,opencode` answers it on the command line; [without a terminal](INSTALL.md#without-a-terminal), as in CI, a first `init` needs it.
+
+Then it asks who should have the memory records, and `--memory personal` or `--memory shared` answers that:
+
+- **personal**, the default: the records stay on this machine, out of git, so a new clone or worktree does not have them.
+- **shared**: the records are committed like the other documents, and everyone with the repository reads them.
+
+`npx velspek update --memory <mode>` [changes the choice](INSTALL.md#personal-and-shared-memory) later.
 
 Then:
 
 1. Fill section 9 of `AGENTS.md`: chat language, stack, commands, the ticket key format, the integration branch and the protected branches.
 2. With Claude Code: for each protected branch other than `main`, add the same deny rules as for `main` to `.claude/settings.json`.
 3. Open a new agent session and check that `AGENTS.md` is loaded; `docs/specs/_tools/README.md` says how.
-4. Add `node docs/specs/_tools/check.mjs` to the CI of the project. It needs Node 18 or later and nothing installed, and reads every spec, ADR and investigation, so it finds what the skills leave out, such as an ADR number taken twice after a merge.
+4. Add `node docs/specs/_tools/check.mjs` to the CI of the project. It needs Node 18 or later and nothing installed, and reads every spec, ADR and investigation, so it finds what the skills leave out, such as an ADR number taken twice after a merge. It reads the memory records too, where they are committed.
 
-What `init` does with files you already have:
-
-| File | What happens |
-|---|---|
-| `AGENTS.md` | Your text stays. The kit's rules are appended as one block between `<!-- velspek:start -->` and `<!-- velspek:end -->`, followed by section 9 for the project specifics. With Codex among the agents, the run warns when the file passes 32 KiB, the part Codex reads by default. |
-| `.claude/settings.json` | With Claude Code: the kit's allow and deny rules are added to yours; nothing is removed. A rule the kit added stays out on `update` once you take it out. A rule you had before the kit is not recorded as the kit's: taken out, it comes back with the next `update`, and stays out when you take it out again. A missing file is written again as a whole. |
-| `.gitignore` | Missing lines are added above yours, so your own rules and exceptions keep the last word. |
-| Specs, ADRs, investigations | Never touched. `init` lists the ones the kit's check does not accept, such as a document of another kind under `docs/specs/`. An ADR in another format under `docs/adr/` is history: it stays as it is, the check leaves it alone and agents take no commands from it. |
+What you already have stays. The kit's rules go into `AGENTS.md` as one marked block after your text, its permission rules are added to yours in `.claude/settings.json`, and your specs, ADRs, investigations and memory records are never touched; `init` and `update` only list the ones the kit's check does not accept. [File by file](INSTALL.md#files-you-already-have).
 
 Later:
 
@@ -92,45 +99,43 @@ npx velspek@latest update
 npx velspek uninstall
 ```
 
-`npx` keeps a package it has fetched once and may run that copy again; `@latest` makes `update` take the newest version. `update` replaces the block in `AGENTS.md` and the kit's own files for the agents chosen before; a file you changed locally is kept and reported. Section 9 is never changed: it is a form for you or your agent to fill. `uninstall` removes what was installed and leaves your documents, section 9 and `.gitignore`; an `AGENTS.md` left with nothing but the kit's empty section 9 goes as a whole. Both read `.velspek.json`, the record of what was installed, so commit it.
-
-A run that cannot finish stops before it writes: a file where the kit needs a folder, a symbolic link that leads out of the project, a damaged `.velspek.json`, a `.velspek.json` written by a newer velspek, damaged markers in `AGENTS.md`. A run interrupted while writing is completed by running the same command again. A checkout that turns line endings into CRLF is not a local change. A skill folder that is a symbolic link to the folder of another agent, such as `.agents/skills` to `.claude/skills`, is one folder for the kit: it writes and removes each file once and leaves the link. When the folder the link names is missing, as after `uninstall` or in a fresh clone, `init` creates it.
+`update` brings the kit's own files and its block in `AGENTS.md` to the newest version; a file you changed locally is kept and reported. Section 9 is never changed: it is a form for you or your agent to fill. `uninstall` removes what was installed and leaves your documents, the memory records and section 9. Both read `.velspek.json`, the record of what was installed, so commit it. More on [both](INSTALL.md#update-and-uninstall), and on [a run that stops](INSTALL.md#a-run-that-stops).
 
 | Option | Effect |
 |---|---|
 | `--dry-run` | show what would change, write nothing |
 | `--force` | overwrite or remove kit files that were changed locally, add back the kit's permission rules you took out, and go back from a newer version of the kit |
-| `--tools <list>` | with `init` or `update`: the agents to install the skills for, of `claude`, `codex`, `cursor`, `opencode`, `copilot`, or `all`. The list is the whole choice: `update --tools claude,opencode` adds OpenCode and removes the kit's files that no agent named needs any more; `.agents/skills/` stays while one of Codex, Cursor and OpenCode is named |
+| `--tools <list>` | with `init` or `update`: the agents to install the skills for, of `claude`, `codex`, `cursor`, `opencode`, `copilot`, or `all`. The list is the whole choice: `update --tools claude,opencode` adds OpenCode and removes the kit's files that no agent named needs any more |
+| `--memory <mode>` | with `init` or `update`: `personal` keeps the memory records out of git, `shared` leaves them to be committed |
 
 ## What gets installed
 
 ```
 AGENTS.md                         rules for agents; section 9 is yours
 .claude/settings.json             shared Claude Code permissions
-.claude/skills/<skill>/           the four skills for Claude Code
+.claude/skills/<skill>/           the six skills for Claude Code
 .agents/skills/<skill>/           the same skills for Codex, Cursor and OpenCode
 .github/skills/<skill>/           the same skills for GitHub Copilot in VS Code
 docs/specs/README.md              the process: steps, sessions, statuses, review findings
 docs/specs/_template/spec.md      the spec template
 docs/specs/_example/              a finished fictional ticket
-docs/specs/_tools/check.mjs       structural check of specs, ADRs and investigations
+docs/specs/_tools/check.mjs       structural check of specs, ADRs, investigations and memory records
+docs/specs/_tools/documents.mjs   how the check and the memory scripts read the documents
 docs/specs/_tools/README.md       the tooling: skills per agent, loading AGENTS.md, permissions, the check
 docs/adr/_template.md             architecture decision records
 docs/investigations/              the investigation process and its templates
+docs/memory/README.md             the memory: what to record, the format, the search
+docs/memory/_template/session.md  the template of a record
+docs/memory/_tools/recall.mjs     the search in the records
+docs/memory/_tools/chats.mjs      hands over the earlier chats for /vel-remember all
+docs/memory/.gitignore            with a personal memory: keeps the records out of git in every clone
+docs/memory/sessions/.gitignore   with a personal memory: the same on this machine, not committed
 .velspek.json                     what was installed, for update and uninstall
 ```
 
-Only the folders of the chosen agents are written; Codex, Cursor and OpenCode read the same folder, so they share one copy. Every copy is the same: `SKILL.md` with `disable-model-invocation: true`, and `agents/openai.yaml`, from which Codex takes the same. Agents also read each other's folders, whichever were chosen, so each copy keeps every agent to explicit invocation. An agent that reads two of the folders lists the skill twice or takes one of the copies (`docs/specs/_tools/README.md`, "Skills"). OpenCode keeps a skill to explicit invocation from version 2.0.23 on; with an older one, the kit's skills may run on their own. The kit ships permission rules for Claude Code only.
+Only the [skill folders](INSTALL.md#skill-folders) of the chosen agents are written, and in each the skills run only when a person invokes them. OpenCode keeps to that from version 2.0.23 on; with an older one, the kit's skills may run on their own. The kit ships permission rules for Claude Code only.
 
-`node docs/specs/_tools/check.mjs` prints every structural problem of the specs, ADRs and investigations and exits with 1, or prints `ok`; with `--ticket <TICKET>` it checks the spec of that ticket only. The skills run it before they report, and `/vel-implement` also before it starts.
-
-### Upgrading from 0.2.0
-
-The skills are `vel-spec`, `vel-implement`, `vel-review` and `vel-investigate` now, so they do not meet a command built into an agent or a skill of your own: `/vel-spec` where it was `/spec`, `$vel-spec` where it was `$spec`. `npx velspek update` writes them, removes the skills under the old names unless you changed them, and brings the block up to date; it leaves section 9 as it is, and names the skills of 0.2.0 it still finds there, once, in the run that updates the kit. Section 9 of 0.2.0 has lines the kit wrote, which the block now holds; delete them by hand:
-
-- `- Agent tooling: Claude Code skills …` names the skill folders of 0.2.0. Delete it: section 9 wins over the block, so an agent would follow it.
-- `- Where architectural decisions are recorded: …` is the "Documents" line of section 0 now.
-- `` - Protected branches (never pushed to, section 6; mirror them in the deny rules of `.claude/settings.json`): `` may stay, with your branches after it; the label is shorter now. So is the one of `- Integration branch`, which named `/review`.
+`node docs/specs/_tools/check.mjs` prints every structural problem of the specs, ADRs, investigations and memory records and exits with 1, or prints `ok`; with `--ticket <TICKET>` it checks the spec of that ticket only. The skills run it before they report, and `/vel-implement` also before it starts.
 
 ## Developing the kit
 
@@ -140,13 +145,9 @@ The skills are `vel-spec`, `vel-implement`, `vel-review` and `vel-investigate` n
 npm test
 ```
 
-A rule has one home: `template/AGENTS.md` for the rules, the two READMEs under `template/docs/` for the process, the templates for the document formats. A skill applies them and a README explains them; neither redefines them.
+A rule has one home: `template/AGENTS.md` for the rules, the three process READMEs under `template/docs/` (`specs`, `investigations`, `memory`) for the process, the templates for the document formats. A skill applies them and a README explains them; neither redefines them.
 
 Issues and pull requests are welcome: [CONTRIBUTING](.github/CONTRIBUTING.md). A security problem goes through the [security policy](.github/SECURITY.md), not a public issue.
-
-## Roadmap
-
-Next: long-term project memory for agents, in design.
 
 ## License
 

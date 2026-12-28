@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // velspek: installs, updates and removes the spec-driven development kit in a repository.
 
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -30,6 +31,15 @@ const ADAPTERS = {
 const TOOLS = Object.keys(ADAPTERS);
 // The agents marked in the question of `init` in a project that shows none, and what `install` takes when it is given none.
 const DEFAULT_TOOLS = ['claude', 'codex'];
+// Who has the memory records of a project: the machine they were written on, or everyone, through git.
+const MEMORY = ['personal', 'shared'];
+const RECORDS = 'docs/memory/sessions';
+// Where the import of earlier chats keeps its files, out of git by a rule of its own.
+const IMPORT = 'docs/memory/.import';
+// Two files keep personal records out of git. The first is committed, so the choice holds in every new clone. The second ignores itself and is only on this
+// machine, so nothing git does takes it away: not a branch without the first one, nor a pull of someone's uninstall or change to a shared memory.
+const GUARD = `${RECORDS}/.gitignore`;
+const GUARDS = new Map([['docs/memory/.gitignore', '/sessions/\n'], [GUARD, '*\n']]);
 // Sections 0–8 of AGENTS.md live between the two markers; everything outside them belongs to the project.
 const START = /<!-- velspek:start[^>]*-->/;
 const END = /<!-- velspek:end -->/;
@@ -46,14 +56,17 @@ Usage: npx velspek <command> [directory] [options]
 
   init        install the kit into the directory (default: the current one)
   update      bring an installed kit to this version
-  uninstall   remove the kit; specs, ADRs and investigations stay
+  uninstall   remove the kit; specs, ADRs, investigations and memory records stay
 
   --dry-run            show what would change, write nothing
   --force              overwrite or remove kit files that were changed locally, add back
                        permission rules taken out by hand, go back from a newer version
   --tools <list>       init, update: the agents to install the skills for, of ${TOOLS.join(', ')}, or all;
                        without it init asks in a terminal and stops without one,
-                       and update keeps the agents installed`;
+                       and update keeps the agents installed
+  --memory <mode>      init, update: personal keeps the memory records out of git, shared
+                       leaves them to be committed; without it a terminal asks once,
+                       and with no terminal a project that has no choice yet gets personal`;
 
 // A checkout may turn line endings into CRLF. Text is compared and hashed with LF, and written with the endings its file has.
 const lf = (text) => text.replace(/\r\n/g, '\n');
@@ -71,13 +84,14 @@ function walk(dir, prefix = '') {
 
 // The files the kit owns in a repository, by path: one copy of each skill in the folder of each chosen agent, the same in every folder,
 // so agents that share a folder share the copy.
-function payload(tools) {
+function payload(tools, memory) {
   const files = new Map(walk(join(TEMPLATE, 'docs')).sort().map((path) => [`docs/${path}`, template(`docs/${path}`)]));
   const folders = [...new Set(tools.map((tool) => ADAPTERS[tool].skills))];
   for (const name of walk(join(TEMPLATE, 'skills')).sort().map((path) => dirname(path))) {
     const copy = { 'SKILL.md': template(`skills/${name}/SKILL.md`), ...SKILL_FILES };
     for (const folder of folders) for (const [path, text] of Object.entries(copy)) files.set(`${folder}/${name}/${path}`, text);
   }
+  if (memory === 'personal') for (const [path, text] of GUARDS) files.set(path, text);
   return files;
 }
 
@@ -101,15 +115,14 @@ const agentRows = (marked = []) => {
   return TOOLS.map((tool, index) => `  ${index + 1}. [${marked.includes(tool) ? 'x' : ' '}] ${ADAPTERS[tool].label.padEnd(width)}  ${ADAPTERS[tool].skills}`).join('\n');
 };
 
-// Asks which agents to install the skills for, with `marked` as the answer to an empty line, until the answer names agents.
-export async function askTools(marked, input = process.stdin, output = process.stdout) {
-  const question = 'Numbers or names separated by commas, "all", or Enter for the marked ones: ';
-  output.write(`Which agents should the kit install its skills for?\n\n${agentRows(marked)}\n\n${question}`);
+// Puts a question until `parse` takes the answer; `option` is what answers it on the command line.
+async function ask({ text, question, parse, option }, input, output) {
+  output.write(`${text}\n\n${question}`);
   const lines = createInterface({ input });
   try {
     for await (const line of lines) {
       try {
-        return parseTools(line.trim() || marked.join(','));
+        return parse(line.trim());
       } catch (error) {
         output.write(`${error.message}\n${question}`);
       }
@@ -117,7 +130,35 @@ export async function askTools(marked, input = process.stdin, output = process.s
   } finally {
     lines.close();
   }
-  throw new Error('no answer to the question: nothing was installed; "--tools <list>" names the agents without asking');
+  throw new Error(`no answer to the question: nothing was installed; "${option}" answers it without asking`);
+}
+
+// Asks which agents to install the skills for, with `marked` as the answer to an empty line, until the answer names agents.
+export function askTools(marked, input = process.stdin, output = process.stdout) {
+  return ask({
+    text: `Which agents should the kit install its skills for?\n\n${agentRows(marked)}`,
+    question: 'Numbers or names separated by commas, "all", or Enter for the marked ones: ',
+    parse: (line) => parseTools(line || marked.join(',')),
+    option: '--tools <list>',
+  }, input, output);
+}
+
+// The memory mode named by a word or its number in the question.
+export function parseMemory(word) {
+  const mode = MEMORY[Number(word) - 1] ?? word;
+  if (!MEMORY.includes(mode)) throw new Error(`${word ? `unknown memory mode ${word}` : 'no memory mode named'}: choose ${MEMORY.join(' or ')}`);
+  return mode;
+}
+
+// Asks who has the memory records, with `marked` as the answer to an empty line.
+export function askMemory(marked = MEMORY[0], input = process.stdin, output = process.stdout) {
+  const mark = (mode) => (mode === marked ? 'x' : ' ');
+  return ask({
+    text: `Who should have the memory records, what /vel-remember saves from conversations in ${RECORDS}?\n\n  1. [${mark('personal')}] personal  not in git: only on this machine, not in a new clone or worktree\n  2. [${mark('shared')}] shared    committed like the other docs: everyone with the repository reads them`,
+    question: 'Number or name, or Enter for the marked one: ',
+    parse: (line) => parseMemory(line || marked),
+    option: '--memory <mode>',
+  }, input, output);
 }
 
 // A warning when package.json of the project lists the kit among its dependencies, or null. The kit is run with npx and needs no install;
@@ -162,6 +203,7 @@ function readManifest(root, force = false) {
   if (typeof manifest.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(manifest.version)) throw damaged('no version like 1.2.3');
   if (newer(manifest.version, VERSION) && !force) throw new Error(`${MANIFEST} was written by velspek ${manifest.version}, and this is ${VERSION}, which would take back what the newer one installed: run "npx velspek@latest", or add --force to go back to ${VERSION}`);
   if (!Array.isArray(manifest.tools) || manifest.tools.some((tool) => !TOOLS.includes(tool))) throw damaged(`tools are not of ${TOOLS.join(', ')}; a newer velspek may have written it`);
+  if (manifest.memory !== undefined && !MEMORY.includes(manifest.memory)) throw damaged(`memory is not ${MEMORY.join(' or ')}; a newer velspek may have written it`);
   if (!isRules(manifest.settings)) throw damaged('settings do not list the allow and deny rules');
   if (manifest.pending !== undefined && !isRules(manifest.pending)) throw damaged('pending does not list the allow and deny rules');
   for (const [path, installed] of Object.entries(manifest.files)) {
@@ -399,13 +441,77 @@ function removeRecorded(root, out, recorded, force, why) {
   }
 }
 
+// Whether the project has memory records, or anything else next to the file that keeps them out of git.
+const hasRecords = (root) => Boolean(statOf(join(root, RECORDS))?.isDirectory()) && readdirSync(join(root, RECORDS)).some((name) => name !== '.gitignore');
+
+const git = (root, ...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+
+// How git treats the records of this folder, as git itself says: `rule`, the file whose rule leaves out a new record, or null when git would take it;
+// and of the records that are there, how many it has already (`tracked`), how many it would take (`open`) and how many it leaves out (`hidden`),
+// since a rule or an exception may be for some names only.
+// Without git or a repository the kit's own files answer.
+function recordsInGit(root) {
+  const count = (...options) => git(root, 'ls-files', '-z', ...options, '--', RECORDS).split('\0').filter((path) => path.endsWith('.md')).length;
+  const sample = `${RECORDS}/2026-01-01-0000-record.md`;
+  try {
+    const state = { rule: null, tracked: count(), open: count('--others', '--exclude-standard'), hidden: count('--others', '--ignored', '--exclude-standard') };
+    try {
+      git(root, 'check-ignore', '-q', sample);
+    } catch (error) {
+      if (error.status === 1) return state;
+      throw error;
+    }
+    // <file>:<line>:<rule>, a tab and the path
+    return { ...state, rule: git(root, 'check-ignore', '-v', sample).replace(/:\d+:[^\t]*\t[\s\S]*$/, '') };
+  } catch {
+    return { rule: [...GUARDS].find(([path, text]) => lf(readText(join(root, path)) ?? '') === text)?.[0] ?? null, tracked: 0, open: 0, hidden: 0 };
+  }
+}
+
+// Whether the guard of this machine keeps the records out by itself, as it has to on a branch without the committed one.
+// Git takes a space before a rule as a part of it, and leaves out the ones after it.
+function guardHolds(root) {
+  const lines = lf(readText(join(root, GUARD)) ?? '').split('\n').map((line) => line.trimEnd());
+  return lines.includes('*') && !lines.some((line) => line.startsWith('!'));
+}
+
+// Says when git treats the records of this folder otherwise than the mode does, whatever the reason: a file changed by hand, a rule of the project,
+// records that were committed before, or records kept private here from the time before the project went over to a shared memory.
+// `remedy` ends the warnings of a personal memory that the guard of this machine would answer.
+function reviewMemory(root, memory, out, { opened = false, remedy = '' } = {}) {
+  if (!isInside(realpathSync(root), physical(root, RECORDS))) {
+    out.note('warning', `${RECORDS} leads out of the project through a symbolic link, so its records are not read: put a folder there`);
+    return;
+  }
+  const { rule, tracked, open, hidden } = recordsInGit(root);
+  if (memory === 'personal') {
+    const line = `put the line * into ${GUARD}, with no exceptions${remedy}`;
+    if (!rule || open) out.note('warning', `git does not leave out ${rule ? `${open} of the records` : 'the records'} in ${RECORDS}, though the memory is personal, so they may get into a commit: ${line}`);
+    else if (!guardHolds(root)) out.note('warning', `${GUARD} does not keep the records out of git by itself, and on a branch without ${[...GUARDS.keys()][0]} they may get into a commit: ${line}`);
+    if (tracked) out.note('warning', `git has ${tracked} of the records in ${RECORDS} already, though the memory is personal: "git rm --cached '${RECORDS}/*.md'" takes them out of the next commit and leaves the files; the commits before keep them`);
+  } else if (rule) {
+    out.note('warning', `the memory is shared, but ${rule} keeps the records of this folder out of git: ${rule.endsWith(GUARD) ? 'when others may read them, run "npx velspek update --memory shared", or change that file if it is your own' : 'change the rule there if they are to be committed'}`);
+  } else if (hidden) {
+    out.note('warning', `the memory is shared, but git leaves out ${hidden} of the records in ${RECORDS} by a rule for some names ("git check-ignore -v <path>" says which): change it if they are to be committed`);
+  } else if (opened) out.note('note', `the memory is shared: the records in ${RECORDS} are no longer kept out of git; read them before you commit them`);
+}
+
+// What a person should know when the memory of a project becomes personal.
+function noteMemory(memory, before, out) {
+  if (memory === 'shared' || memory === before) return;
+  out.note('note', `the memory is personal: git is told to leave out the records in ${RECORDS}, so a new clone or worktree does not have them; "npx velspek update --memory shared" changes that`);
+}
+
 // `init` and `update`: writes the kit's files, keeps the ones changed locally, and records what it installed.
-export function install(root, { dryRun = false, force = false, tools: chosen } = {}) {
+export function install(root, { dryRun = false, force = false, tools: chosen, memory: mode } = {}) {
   const old = readManifest(root, force);
   const tools = chosen ?? old?.tools ?? DEFAULT_TOOLS;
+  const memory = mode ?? old?.memory ?? MEMORY[0];
   const out = output(root, dryRun);
-  const manifest = { version: VERSION, tools, files: {}, settings: { allow: [], deny: [] } };
-  const files = payload(tools);
+  // A link of the records that leads nowhere stops the run here, before anything is written.
+  physical(root, RECORDS);
+  const manifest = { version: VERSION, tools, memory, files: {}, settings: { allow: [], deny: [] } };
+  const files = payload(tools, memory);
   // The recorded checksums by the place of the file on disk: a file the kit wrote is the kit's by whichever path this run reaches it.
   const recorded = new Map(Object.entries(old?.files ?? {}).map(([path, installed]) => [physical(root, path), installed]));
   // A SKILL.md of the same name that the kit did not write is the project's own skill: it stays, and nothing goes next to it,
@@ -415,6 +521,7 @@ export function install(root, { dryRun = false, force = false, tools: chosen } =
     if (current === null || force || lf(current) === files.get(path) || recorded.has(physical(root, path))) continue;
     for (const other of [...files.keys()]) if (other.startsWith(`${dirname(path)}/`) && other !== path) files.delete(other);
   }
+  const others = [];
   for (const [path, text] of files) {
     const current = readText(join(root, path));
     const installed = recorded.get(physical(root, path));
@@ -426,12 +533,19 @@ export function install(root, { dryRun = false, force = false, tools: chosen } =
     } else {
       out.note('kept', `${path} (${installed ? 'changed locally' : 'not written by the kit'}; --force overwrites it)`);
       if (installed) manifest.files[path] = installed;
+      if (path.endsWith('.mjs')) others.push(path);
     }
   }
+  if (others.length) out.note('warning', `the kit's scripts work together, and ${others.join(', ')} is not the one of ${VERSION}: the check may pass over the memory records, or a script may not start; bring the change into the kit's file, or run the command again with --force`);
   // A recorded file that no agent needs any more stays when it is one of the files the run keeps, reached through a folder that links to another.
   const stale = Object.entries(old?.files ?? {}).filter(([path]) => !files.has(path));
+  // The guard of this machine is left by an uninstall, and stays when others made the memory shared: the records here were written as personal.
+  // It goes when the person here says shared, recorded or not.
+  const guard = readText(join(root, GUARD));
+  if (memory === 'shared' && mode && !old?.files[GUARD] && guard !== null && lf(guard) === GUARDS.get(GUARD)) stale.push([GUARD, sha(guard)]);
   const kept = new Set(stale.length ? [...files.keys()].map((path) => physical(root, path)) : []);
   removeRecorded(root, out, stale.filter(([path]) => !kept.has(physical(root, path))), force, 'no longer in the kit, changed locally');
+  noteMemory(memory, old?.memory, out);
   reviewAgents(syncAgents(root, out), tools, old !== null && newer(VERSION, old.version), out);
   const settings = syncSettings(root, old?.settings, { wanted: tools.some((tool) => ADAPTERS[tool].settings), force, pending: old?.pending });
   manifest.settings = settings.rules;
@@ -453,6 +567,8 @@ export function install(root, { dryRun = false, force = false, tools: chosen } =
   const changed = previous === null || lf(previous) !== next;
   if (changed || settings.text !== null) out.write(MANIFEST, next, changed ? (old ? 'updated' : 'added') : undefined);
   out.apply();
+  // Asked of git once the files are in place; a dry run has put none there.
+  if (!dryRun) reviewMemory(root, memory, out, { opened: stale.some(([path]) => path === GUARD), remedy: ', or run the command again with --force' });
   return out.report;
 }
 
@@ -462,7 +578,12 @@ export function uninstall(root, { dryRun = false, force = false } = {}) {
   const old = readManifest(root, force);
   if (!old) throw new Error(`no ${MANIFEST} in ${root}: the kit is not installed there`);
   const out = output(root, dryRun);
-  removeRecorded(root, out, Object.entries(old.files), force, 'changed locally; --force removes it');
+  // Without the kit the personal records stay personal: the guard of this machine goes only when there are none, and a clone that had none yet gets it.
+  const guarded = old.memory === 'personal' && hasRecords(root);
+  if (guarded && readText(join(root, GUARD)) === null) out.write(GUARD, GUARDS.get(GUARD), 'added');
+  if (guarded) out.note('kept', `the memory records in ${RECORDS}, and ${GUARD}, so that git goes on leaving them out`);
+  if (statOf(join(root, IMPORT))?.isDirectory()) out.note('kept', `${IMPORT}, which /vel-remember all made and which may hold the text of your chats: delete it when you do not need it`);
+  removeRecorded(root, out, Object.entries(old.files).filter(([path]) => !(guarded && path === GUARD)), force, 'changed locally; --force removes it');
   const agents = readText(join(root, 'AGENTS.md'));
   if (agents !== null && findBlock(agents) !== null) {
     const rest = agents.replace(BLOCK_AND_GAP, '');
@@ -472,6 +593,7 @@ export function uninstall(root, { dryRun = false, force = false } = {}) {
   writeSettings(out, syncSettings(root, old.settings, { wanted: false }));
   out.remove(MANIFEST);
   out.apply();
+  if (guarded && !dryRun) reviewMemory(root, 'personal', out);
   return out.report;
 }
 
@@ -479,6 +601,7 @@ async function main(argv) {
   const options = { dryRun: false, force: false };
   const words = [];
   let list;
+  let mode;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--help' || arg === '-h') return console.log(USAGE);
@@ -487,6 +610,7 @@ async function main(argv) {
     else if (arg === '--force') options.force = true;
     // --only is the name the option had while it took one tool.
     else if (arg === '--tools' || arg === '--only') list = argv[(index += 1)] ?? '';
+    else if (arg === '--memory') mode = argv[(index += 1)] ?? '';
     else if (arg.startsWith('-')) throw new Error(`unknown option ${arg}`);
     else words.push(arg);
   }
@@ -494,7 +618,9 @@ async function main(argv) {
   const root = resolve(directory);
   if (!['init', 'update', 'uninstall'].includes(command) || words.length > 2) throw new Error(`expected one command: init, update or uninstall\n\n${USAGE}`);
   if (list !== undefined && command === 'uninstall') throw new Error('uninstall removes the whole kit and takes no --tools; to drop an agent, run "npx velspek update --tools <the agents to keep>"');
+  if (mode !== undefined && command === 'uninstall') throw new Error('uninstall leaves the memory records as they are and takes no --memory');
   if (list !== undefined) options.tools = parseTools(list);
+  if (mode !== undefined) options.memory = parseMemory(mode);
   if (!existsSync(root)) throw new Error(`no directory ${root}`);
   if (command === 'update' && !readManifest(root, options.force)) throw new Error(`no ${MANIFEST} in ${root}: run "npx velspek init" first`);
   // A first install needs a person's choice of agents: asked in a terminal, named with --tools without one. A repeated init keeps the recorded ones.
@@ -505,14 +631,23 @@ async function main(argv) {
     const marked = detectTools(root);
     throw new Error(`init asks which agents to install the skills for, and there is no terminal to ask in; nothing was installed.\nName them with --tools, by name or number, or all:\n\n${agentRows(marked)}\n\n  npx velspek init --tools ${marked.join(',')}${marked === DEFAULT_TOOLS ? '' : '   (the agents marked: this project shows signs of them)'}`);
   }
+  // The memory is asked about like the agents, and on an update once: a project of a version before the memory has no choice recorded.
+  // With no terminal it is personal, which publishes nothing and can be changed at any time.
+  if (command !== 'uninstall' && !options.memory && process.stdin.isTTY && process.stdout.isTTY) {
+    const recorded = readManifest(root, options.force)?.memory;
+    if (command === 'init' || !recorded) {
+      options.memory = await askMemory(recorded);
+      console.log();
+    }
+  }
   const warning = dependencyWarning(root);
   if (warning) console.error(`velspek: ${warning}\n`);
   const report = command === 'uninstall' ? uninstall(root, options) : install(root, options);
   for (const line of report) console.log(line);
   const done = { init: 'installed', update: 'updated', uninstall: 'removed' }[command];
   console.log(report.length ? `\nvelspek ${VERSION}: ${options.dryRun ? 'dry run, nothing written' : done}` : `velspek ${VERSION}: already up to date`);
-  if (command !== 'init' || options.dryRun) return;
-  if (report.length) {
+  if (command === 'uninstall' || options.dryRun) return;
+  if (command === 'init' && report.length) {
     const manifest = readManifest(root);
     const adapters = manifest.tools.map((tool) => ADAPTERS[tool]);
     // A vel-spec of the project's own that the kit kept is not the kit's skill: the step names only the agents that have the kit's.
@@ -527,7 +662,8 @@ async function main(argv) {
   const problems = check(root);
   if (problems.length) {
     console.log(`\nThe check the skills run, node docs/specs/_tools/check.mjs, reports ${problems.length} problem(s) in this project:\n${problems.map((problem) => `  ${problem}`).join('\n')}`);
-    console.log('It reads the documents under docs/specs, docs/adr and docs/investigations as specs, ADRs and investigations (docs/specs/_tools/README.md, "Check"). Nothing was changed in them.');
+    console.log('It reads the documents under docs/specs, docs/adr, docs/investigations and docs/memory/sessions as specs, ADRs, investigations and memory records (docs/specs/_tools/README.md, "Check"). Nothing was changed in them.');
+    if (command === 'update') console.log('A newer version of the kit may check what an older one passed over.');
   }
 }
 

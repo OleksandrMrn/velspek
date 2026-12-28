@@ -17,7 +17,10 @@
       "Bash(wc *)",
       "Bash(diff *)",
       "Bash(node docs/specs/_tools/check.mjs)",
-      "Bash(node docs/specs/_tools/check.mjs --ticket *)"
+      "Bash(node docs/specs/_tools/check.mjs --ticket *)",
+      "Bash(node docs/memory/_tools/recall.mjs)",
+      "Bash(node docs/memory/_tools/recall.mjs *)",
+      "Bash(git hash-object *)"
     ],
     "deny": [
       "Bash(git push *--force*)",
