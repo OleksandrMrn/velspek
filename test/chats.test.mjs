@@ -1018,7 +1018,7 @@ test('when no decoder is available the count covers every project and plain chat
 
 // Stands in for the `opencode` command: answers from chats.json next to it, 1.x or 2.x by the version there, and notes what it was asked.
 const STAND_IN = `
-import { appendFileSync, fstatSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, fstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1043,7 +1043,9 @@ if (!first && args[0] === 'api') {
   print({ data, cursor: { previous: null, next: data.length ? String(at + page) : null } });
 }
 if (first && args.slice(0, 2).join(' ') === 'session list') {
-  const own = chats.filter(({ info }) => info.directory.startsWith(realpathSync.native(process.cwd())) || info.projectID === 'everywhere');
+  // One folder can have two names, as a short one on Windows.
+  const real = (path) => (existsSync(path) ? realpathSync.native(path) : path);
+  const own = chats.filter(({ info }) => real(info.directory).startsWith(real(process.cwd())) || info.projectID === 'everywhere');
   print(own.length ? own.map(({ info }) => ({ id: info.id, title: info.title, directory: info.directory })) : '');
 }
 const id = first ? args[0] === 'export' && args[1] : args.slice(0, 2).join(' ') === 'session export' && args[2];
