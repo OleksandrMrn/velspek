@@ -6,7 +6,7 @@ import { closeSync, createReadStream, openSync, readdirSync, readFileSync } from
 import { basename, isAbsolute, join } from 'node:path';
 import * as zlib from 'node:zlib';
 
-import { mask, PASTED } from './chat-text.mjs';
+import { agent, answer, mask, pasted, person, pictures as shown } from './chat-text.mjs';
 
 // Codex prefers the plain file when both names exist. A background job may exchange them even
 // between listing the folder and opening the file. Once open, keep the handle for the whole read.
@@ -122,11 +122,6 @@ function indexes(home, warnings) {
   return { names, imported };
 }
 
-const person = (text) => ({ who: 'USER', text });
-const agent = (text) => ({ who: 'AGENT', text });
-const answer = (question, reply) => person(`[answer to the agent's question "${question}"] ${reply}`);
-const pasted = (text) => `[pasted, not the person's own words: ${text.slice(0, PASTED)}${text.length > PASTED ? ' … cut' : ''}]`;
-
 // The desktop puts files and browser state before the request. A pasted file may have only
 // a path here. Never open it or hand over a list of local paths as the person's words.
 function request(text, unknown) {
@@ -194,7 +189,7 @@ function userWords(text, pictures, unknown) {
     });
   }
   const own = request(text, unknown);
-  const picture = pictures ? `[${pictures === 1 ? 'a picture' : `${pictures} pictures`}, not shown here]` : '';
+  const picture = pictures ? shown(pictures) : '';
   return own || picture ? [person([picture, own].filter(Boolean).join('\n'))] : [];
 }
 

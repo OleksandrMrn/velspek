@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +12,7 @@ import * as zlib from 'node:zlib';
 
 import { findChats, localDate } from '../template/docs/memory/_tools/chats.mjs';
 import { readRollout } from '../template/docs/memory/_tools/codex.mjs';
+import { commands } from '../template/docs/memory/_tools/opencode.mjs';
 import { check } from '../template/docs/specs/_tools/check.mjs';
 
 const KIT = resolve(dirname(fileURLToPath(import.meta.url)), '../template');
@@ -24,7 +25,7 @@ const line = (type, at, content, more = {}) => ({ type, uuid: `u${(count += 1)}`
 const user = (at, text, more) => line('user', at, text, { origin: { kind: 'human' }, ...more });
 const agent = (at, text, more) => line('assistant', at, [{ type: 'thinking', thinking: 'HIDDEN' }, { type: 'text', text }, { type: 'tool_use', id: 't', name: 'Bash', input: { command: 'HIDDEN' } }], more);
 
-// Runs `body` with a project and both chat folders next to it. Neither reader sees real chats.
+// Runs `body` with a project and the chats of each agent next to it. No reader sees real chats, and the real `opencode` is not run.
 function inProject(body) {
   const top = realpathSync(mkdtempSync(join(tmpdir(), 'kit-chats-')));
   const root = join(top, 'app');
@@ -44,7 +45,7 @@ function inProject(body) {
     writeFileSync(file, [first, ...rows].map((row, ordinal) => typeof row === 'string' ? row : JSON.stringify({ ordinal, ...row })).join('\n') + '\n');
     return file;
   };
-  const env = { ...process.env, CLAUDE_CONFIG_DIR: claude, CLAUDE_CODE_SESSION_ID: '', CODEX_HOME: codex, CODEX_THREAD_ID: '', CODEX_SESSION_ID: '' };
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: claude, CLAUDE_CODE_SESSION_ID: '', CODEX_HOME: codex, CODEX_THREAD_ID: '', CODEX_SESSION_ID: '', XDG_DATA_HOME: join(top, 'data'), OPENCODE_SESSION_ID: '' };
   const script = join(root, 'docs/memory/_tools/chats.mjs');
   // The portion the last `next` named: its name, and the text of its file.
   let last;
@@ -56,18 +57,21 @@ function inProject(body) {
   };
   // What a portion hands over, without the words from before it.
   const batch = (name) => whole(name).replace(/^BEFORE, .*\n(?:(?: {2}.*)?\n)*/gm, '');
-  const run = (...args) => {
+  // The person has agreed to all the agents, unless a test asks as it stands.
+  const agreed = (args) => (args[0] === 'next' && !args.includes('--agents') ? [...args, '--agents', 'claude,codex,opencode'] : args);
+  const run = (...args) => ask(...agreed(args));
+  const ask = (...args) => {
     const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', cwd: tmpdir(), env });
     last = /\.import\/([0-9a-f]{8})\.md: portion \1, /.exec(result.stdout)?.[1] ?? last;
     return result;
   };
   const start = (...args) => new Promise((resolved) => {
-    execFile(process.execPath, [script, ...args], { cwd: tmpdir(), env }, (error, stdout, stderr) => resolved({ status: error?.code ?? 0, stdout, stderr }));
+    execFile(process.execPath, [script, ...agreed(args)], { cwd: tmpdir(), env }, (error, stdout, stderr) => resolved({ status: error?.code ?? 0, stdout, stderr }));
   });
-  const find = (options) => findChats(root, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', ...options });
+  const find = (options) => findChats(root, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', opencodeData: join(top, 'data/opencode'), opencodeSession: '', ...options });
   const clean = () => rmSync(top, { recursive: true, force: true });
   try {
-    const wait = body({ top, root, claude, codex, env, chat, rollout, run, start, find, portion, batch, whole });
+    const wait = body({ top, root, claude, codex, env, chat, rollout, run, ask, start, find, portion, batch, whole });
     if (wait) return wait.finally(clean);
   } catch (error) {
     clean();
@@ -77,6 +81,8 @@ function inProject(body) {
 }
 
 const ids = ({ chats }) => chats.map(({ id }) => id);
+// The files of the script, without the marks of the agents the person agreed to.
+const files = (folder) => readdirSync(folder).filter((name) => !name.endsWith('.asked')).sort();
 
 test('the chats of a project are found by the folder recorded in them, whatever their own folder is called', async () => {
   await inProject(async ({ top, root, chat, find }) => {
@@ -136,7 +142,7 @@ test('a folder that goes by two names is one folder', async (t) => {
     // The folder the chat was started in is gone, the worktree above it is not.
     chat('-p', 'e', join(other, 'tree', 'gone', 'deeper'), user('11-05T10:00', 'In a folder that was removed.'));
     for (const place of [root, join(other, 'app')]) {
-      const found = await findChats(place, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', from: [join(other, 'before')] });
+      const found = await findChats(place, { claude, codex, now: NOW, session: '', thread: '', codexSession: '', opencodeData: join(top, 'data/opencode'), opencodeSession: '', from: [join(other, 'before')] });
       assert.deepEqual([ids(found), found.empty], [['a', 'b', 'c', 'd', 'e'], []]);
     }
   });
@@ -264,7 +270,7 @@ test('portions go from the oldest chat on, none is lost or repeated, and a chat 
       seen.push(...text.match(/(m\d+|early|fork)\./g));
       assert.match(run('done', portion()).stdout, /Marked as recorded/);
       // The text goes with the mark; what stays are the ids of the messages.
-      assert.ok(readdirSync(join(root, WORK)).every((name) => name === '.gitignore' || name.endsWith('.recorded.json')));
+      assert.ok(files(join(root, WORK)).every((name) => name === '.gitignore' || name.endsWith('.recorded.json')));
     }
     assert.deepEqual(seen, ['early.', ...said.map((_, index) => `m${index}.`), 'fork.']);
     assert.match(run().stdout, /All of them are recorded/);
@@ -328,7 +334,7 @@ test('a portion marked while another run takes it does not stay', () => inProjec
     await new Promise((resolved) => setTimeout(resolved, round * 15));
     const [taken, marked] = await Promise.all([again, start('done', portion())]);
     assert.deepEqual([taken.status, marked.status], [0, 0], taken.stderr + marked.stderr);
-    assert.deepEqual(readdirSync(join(root, WORK)).sort(), ['.gitignore', `${portion()}.recorded.json`]);
+    assert.deepEqual(files(join(root, WORK)), ['.gitignore', `${portion()}.recorded.json`]);
   }
 }));
 
@@ -385,17 +391,17 @@ test('only the files of portions are touched, and only as they were handed over'
 
 test('the text of a portion that was left goes after a week', () => {
   inProject(({ root, claude, chat, run, portion }) => {
-    const names = () => readdirSync(join(root, WORK)).filter((name) => name !== '.gitignore').sort();
+    const names = () => files(join(root, WORK)).filter((name) => name !== '.gitignore');
     chat('-p', 'a', root, user('10-01T10:00', 'Private.'));
     run('next');
-    const files = [`${portion()}.md`, `${portion()}.waiting.json`];
+    const taken = [`${portion()}.md`, `${portion()}.waiting.json`];
     rmSync(join(claude, 'projects', '-p', 'a.jsonl'));
     run('next');
-    assert.deepEqual(names(), files);
+    assert.deepEqual(names(), taken);
     const draft = `${portion()}.md.123.new`;
     writeFileSync(join(root, WORK, draft), 'Private.');
     const past = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
-    for (const name of [...files, draft]) utimesSync(join(root, WORK, name), past, past);
+    for (const name of [...taken, draft]) utimesSync(join(root, WORK, name), past, past);
     run('next');
     assert.deepEqual(names(), []);
   });
@@ -891,7 +897,7 @@ test('an existing Claude ledger still holds, and after the upgrade both agents s
   writeFileSync(join(folder, `${name}.recorded.json`), JSON.stringify([id]));
   chat('-p', 'claude', root, user('10-01T08:00', 'Before the upgrade.', { uuid: id }), user('10-03T08:00', `second. ${'b'.repeat(460)}`), agent('10-05T08:00', `fourth. ${'d'.repeat(460)}`));
   rollout('codex', [said('10-06T08:00', id, `first. ${'a'.repeat(460)}`, { completed_at_ms: Date.parse('2026-10-02T08:00Z') }), replied('10-04T08:00', 'item-2', `third. ${'c'.repeat(460)}`)]);
-  assert.match(run().stdout, /Claude Code: 1 chat .*Codex: 1 chat .*\nFirst run with Codex/);
+  assert.match(run().stdout, /Claude Code: 1 chat .*Codex: 1 chat .*\nFirst run with Codex.*\n.*next --agents claude,codex,/);
   run('next', '--budget', '1000');
   assert.deepEqual(batch().match(/(first|second|third|fourth)\./g), ['first.', 'second.']);
   assert.doesNotMatch(batch(), /Before the upgrade/);
@@ -905,19 +911,6 @@ test('an existing Claude ledger still holds, and after the upgrade both agents s
   run('done', portion());
   assert.match(run('next').stdout, /Nothing left/);
   assert.equal(readFileSync(join(folder, `${name}.recorded.json`), 'utf8'), JSON.stringify([id]));
-}));
-
-test('the first run with Codex is announced until a run hands over a portion, also one of Claude Code alone', () => inProject(({ root, chat, rollout, run, batch, portion }) => {
-  chat('-p', 'claude', root, user('10-01T08:00', `first. ${'a'.repeat(900)}`), user('10-02T08:00', `second. ${'b'.repeat(900)}`));
-  run('next', '--budget', '1000');
-  run('done', portion());
-  rollout('codex', [said('10-03T08:00', 'item-1', `third. ${'c'.repeat(900)}`)]);
-  assert.match(run().stdout, /First run with Codex/);
-  assert.match(run().stdout, /First run with Codex/);
-  run('next', '--budget', '1000');
-  assert.deepEqual(batch().match(/^agent: .*/gm), ['agent: claude']);
-  run('done', portion());
-  assert.doesNotMatch(run().stdout, /First run with Codex/);
 }));
 
 test('what Codex keeps for itself is not reported as not understood', () => inProject(async ({ rollout, find }) => {
@@ -1021,4 +1014,487 @@ test('when no decoder is available the count covers every project and plain chat
   }
   assert.match(batch(), /Readable\./);
   assert.equal(batch().includes('With Zstd.'), Boolean(zlib.createZstdDecompress));
+}));
+
+// Stands in for the `opencode` command: answers from chats.json next to it, 1.x or 2.x by the version there, and notes what it was asked.
+const STAND_IN = `
+import { appendFileSync, fstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const here = dirname(fileURLToPath(import.meta.url));
+const { version, server = 'stopped', moving = [], chats, page = 2, locked = 0, cut, broken, first = version.startsWith('1.') } = JSON.parse(readFileSync(join(here, 'chats.json'), 'utf8'));
+const args = process.argv.slice(2);
+appendFileSync(join(here, 'calls'), args.join(' ') + '\\n');
+const fail = (text) => { process.stderr.write('\\x1b[91mError: \\x1b[0m' + text + '\\n'); process.exit(1); };
+const print = (value) => { process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value)); process.exit(0); };
+// 1.x cuts off what it writes to a pipe.
+if (!fstatSync(1).isFile()) fail('not a file');
+if (args[0] === '--version') print('opencode v' + version);
+const turn = (name) => { appendFileSync(join(here, name), '.'); return readFileSync(join(here, name)).length - 1; };
+const alone = args.at(-1) === '--standalone';
+if (!first && args.join(' ') === 'service status') print(server);
+if (!first && alone !== (server === 'stopped')) fail('would start a server that stays');
+if (!first && args[0] === 'api') {
+  const url = new URL(args[2], 'http://x');
+  if (url.pathname.endsWith('/migration/v1')) { const at = moving.length && Math.min(turn('moves'), moving.length - 1); moving[at]?.fail || !moving.length ? fail(moving[at]?.fail ?? 'HTTP 404 Not Found') : print(moving[at]); }
+  const at = Number(url.searchParams.get('cursor') ?? 0);
+  if (!at && url.searchParams.get('parentID') !== 'null') fail('subagents asked for');
+  const data = chats.slice(at, at + page).map(({ info }) => info);
+  print({ data, cursor: { previous: null, next: data.length ? String(at + page) : null } });
+}
+if (first && args.slice(0, 2).join(' ') === 'session list') {
+  const own = chats.filter(({ info }) => info.directory.startsWith(realpathSync.native(process.cwd())) || info.projectID === 'everywhere');
+  print(own.length ? own.map(({ info }) => ({ id: info.id, title: info.title, directory: info.directory })) : '');
+}
+const id = first ? args[0] === 'export' && args[1] : args.slice(0, 2).join(' ') === 'session export' && args[2];
+const chat = chats.find(({ info }) => info.id === id);
+if (!chat) fail('Session not found: ' + id);
+if (broken === id) fail('HTTP 503 Service Unavailable');
+if (locked && turn('locks') < locked) fail('Unexpected error database is locked');
+print(cut === id ? JSON.stringify(chat).slice(0, -20) : chat);
+`;
+
+// Puts the stand-in next to the project, and gives its --opencode, a way to change what it answers and what it was asked.
+function standIn(top, data) {
+  const folder = join(top, 'opencode-cli');
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, 'opencode.mjs');
+  writeFileSync(file, STAND_IN);
+  const set = (more) => {
+    data = { ...data, ...more };
+    writeFileSync(join(folder, 'chats.json'), JSON.stringify(data));
+    for (const name of ['calls', 'moves', 'locks']) rmSync(join(folder, name), { force: true });
+  };
+  set({});
+  return { file, set, calls: () => readFileSync(join(folder, 'calls'), 'utf8').trim().split('\n') };
+}
+
+const at = (moment) => Date.parse(`2026-${moment}:00.000Z`);
+// A chat of 2.x and its messages.
+const second = (id, directory, messages, more = {}) => ({ info: { id: `ses_${id}`, projectID: 'p', title: `Title ${id}`, time: { created: messages[0]?.time.created ?? at('10-01T00:00'), updated: at('12-01T10:00') }, location: { directory }, ...more }, messages });
+const m2 = (id, moment, type, data) => ({ id: `msg_${id}`, time: { created: at(moment) }, type, ...data });
+const user2 = (id, moment, text, more) => m2(id, moment, 'user', { text, ...more });
+const agent2 = (id, moment, text, ...tools) => m2(id, moment, 'assistant', { content: [{ type: 'reasoning', text: 'HIDDEN' }, ...(text ? [{ type: 'text', text }] : []), ...tools] });
+const tool2 = (name, state, moment = '10-01T10:30') => ({ type: 'tool', id: 'call', name, state, time: { created: at(moment), completed: at(moment) } });
+// The same of 1.x, where the words are in parts.
+const first = (id, directory, messages, more = {}) => ({ info: { id: `ses_${id}`, projectID: 'p', title: `Title ${id}`, directory, time: { created: messages[0]?.info.time.created ?? 0, updated: at('12-01T10:00') }, ...more }, messages });
+const m1 = (id, moment, role, parts, more) => ({ info: { id: `msg_${id}`, role, time: { created: at(moment), ...(role === 'assistant' ? { completed: at(moment) } : {}) }, ...more }, parts: parts.map((part, index) => ({ id: `prt_${id}_${index}`, ...part })) });
+const text1 = (text, more) => ({ type: 'text', text, ...more });
+const saidIn = (chat) => chat.messages.map(({ who, text }) => `${who} ${text}`);
+
+test('OpenCode 2.x is asked through its command for the words of the person and the agent only', () => inProject(async ({ top, root, run, find, batch, env }) => {
+  const comments = [{ path: 'src/a.ts', selection: { startLine: 5, endLine: 3 }, comment: 'Too slow.' }, { type: 'quote', text: 'Quoted.', comment: 'I agree.' }, { type: 'note', subject: 'the button', comment: 'Too small.' }];
+  const { file, set, calls } = standIn(top, { version: '2.7.0', chats: [
+    second('one', join(root, 'src'), [
+      user2('1', '10-01T10:00', 'Fix it.\nAttached file: `/HIDDEN`\nThe user made the following comment HIDDEN', { metadata: { displayText: 'Fix it.', attachments: [{ name: 'a', mime: 'text/plain', path: '/HIDDEN' }], comments } }),
+      agent2('2', '10-01T10:01', 'Which way?', tool2('question', { status: 'completed', input: { questions: [{ question: 'Way?' }, { question: 'HIDDEN' }] }, metadata: { answers: [['A', 'B'], []] } }), tool2('shell', { status: 'completed', input: { command: 'HIDDEN' }, metadata: { answers: [['HIDDEN']] } })),
+      agent2('3', '10-01T10:31', '', tool2('shell', { status: 'error', error: { type: 'permission.rejected', message: 'Keep x.' } }, '10-01T10:32'), tool2('shell', { status: 'error', error: { type: 'permission.rejected', message: 'Permission denied: HIDDEN' } })),
+      m2('4', '10-01T10:33', 'shell', { command: 'npm test', output: { output: 'HIDDEN' } }),
+      ...['synthetic', 'system', 'skill', 'compaction', 'idle', 'agent-switched', 'model-switched'].map((type) => m2(type, '10-01T10:34', type, { text: 'HIDDEN', summary: 'HIDDEN' })),
+      user2('5', '10-01T10:35', 'Voice delegation. v2\n{"instruction":"Ship it.","transcript_delta":["HIDDEN"]}'),
+      user2('6', '10-01T10:36', 'Look.', { files: [{ mime: 'image/png', data: 'HIDDEN' }, { mime: 'text/plain', data: 'HIDDEN', mention: { text: '@b.txt' } }] }),
+      agent2('7', '10-01T10:37', 'token=abc123456789'),
+    ]),
+    second('sub', root, [user2('8', '10-01T10:00', 'HIDDEN')], { parentID: 'ses_one' }),
+    second('far', join(top, 'elsewhere'), [user2('9', '10-01T10:00', 'HIDDEN')]),
+    second('gone', join(top, 'before'), [user2('10', '10-01T10:00', 'HIDDEN')]),
+    second('recent', root, [user2('11', '12-27T11:55', 'HIDDEN')]),
+  ] });
+  const found = await find({ opencode: file });
+  assert.deepEqual(ids(found), ['one']);
+  assert.equal(found.open, 1);
+  assert.deepEqual([...found.gone.keys()].sort(), [join(top, 'before'), join(top, 'elsewhere')]);
+  assert.equal(found.chats[0].skipped, 0);
+  assert.deepEqual(saidIn(found.chats[0]), [
+    'USER [a file, not shown here]\nFix it.\n[comment on src/a.ts, lines 3-5] Too slow.\n[pasted, not the person\'s own words: Quoted.]\nI agree.\n[comment on the button] Too small.',
+    'AGENT Which way?',
+    'USER [answer to the agent\'s question "Way?"] A, B',
+    'USER [refused what the agent was about to do, by the person or by a plugin] Keep x.',
+    'USER [command the person ran: npm test]',
+    'USER [said by voice, in the words of the voice agent] Ship it.',
+    'USER [a picture, not shown here]\nLook.',
+    'AGENT token=[secret removed]',
+  ]);
+  // Without a server each call gets one of its own, and none is left running; one that runs is used. Only chats of the project are exported.
+  assert.deepEqual(calls().filter((call) => call.startsWith('session')).sort(), ['session export ses_one --standalone', 'session export ses_recent --standalone']);
+  set({ server: 'http://127.0.0.1:1' });
+  assert.deepEqual(ids(await find({ opencode: file })), ['one']);
+  assert.ok(calls().every((call) => !call.includes('--standalone')));
+  // The text of a chat does not stay anywhere but in the portion.
+  env.TMPDIR = env.TEMP = env.TMP = join(top, 'tmp');
+  mkdirSync(env.TMPDIR);
+  assert.match(run('--opencode', file).stdout, /OpenCode: 2 chats through .*opencode\.mjs 2\.7\.0\./);
+  run('next', '--opencode', file);
+  assert.match(batch(), /=== CHAT one: Title one\nagent: opencode\ndate: .*\nbranch: none\npart: whole/);
+  // Git may keep a file of its own there.
+  assert.deepEqual(readdirSync(env.TMPDIR).filter((name) => name.startsWith('velspek')), []);
+}));
+
+test('a chat of OpenCode 1.x reads the same after 2.x took it over, and does not come again', () => inProject(async ({ top, root, run, find, portion }) => {
+  const question = { input: { questions: [{ question: 'Which?' }] }, metadata: { answers: [['16']] } };
+  const refused = 'The user rejected permission to use this specific tool call with the following feedback: Not that one.';
+  const note = 'The user made the following comment regarding line 3 of src/a.ts: Rename it.';
+  const { file, set, calls } = standIn(top, { version: '1.19.6', chats: [first('one', root, [
+    m1('1', '10-01T10:00', 'user', [text1('Use Postgres.'), text1('HIDDEN', { synthetic: true }), text1('HIDDEN', { ignored: true }), { type: 'file', mime: 'text/plain', source: { text: { value: '@a' } } }, { type: 'agent', name: 'x' }]),
+    m1('2', '10-01T10:01', 'assistant', [{ type: 'step-start' }, { type: 'reasoning', text: 'HIDDEN' }, text1('Agreed.'), { type: 'tool', tool: 'question', state: { status: 'completed', output: 'HIDDEN', ...question, time: { start: at('10-01T10:02'), end: at('10-01T10:03') } } }, { type: 'patch' }, { type: 'step-finish' }]),
+    m1('3', '10-01T10:04', 'user', [text1('The following tool was executed by the user', { synthetic: true })]),
+    m1('4', '10-01T10:04', 'assistant', [{ type: 'tool', tool: 'bash', state: { status: 'completed', input: { command: 'git status' }, output: 'HIDDEN', time: {} } }]),
+    m1('5', '10-01T10:05', 'assistant', [{ type: 'tool', tool: 'bash', state: { status: 'error', input: { command: 'HIDDEN' }, error: refused, time: { end: at('10-01T10:06') } } }]),
+    m1('6', '10-01T10:07', 'user', [{ type: 'compaction' }]),
+    m1('7', '10-01T10:08', 'assistant', [text1('HIDDEN')], { summary: true }),
+    m1('8', '10-01T10:09', 'user', [text1(note, { synthetic: true, metadata: { opencodeComment: { path: 'src/a.ts', selection: { startLine: 3, endLine: 3 }, comment: 'Rename it.' } } })]),
+    m1('9', '10-01T10:10', 'user', [{ type: 'subtask', prompt: 'HIDDEN' }]),
+  ])] });
+  const words = ['USER Use Postgres.', 'AGENT Agreed.', 'USER [answer to the agent\'s question "Which?"] 16', 'USER [command the person ran: git status]', 'USER [refused what the agent was about to do] Not that one.'];
+  const before = await find({ opencode: file });
+  assert.equal(before.chats[0].skipped, 0);
+  assert.deepEqual(saidIn(before.chats[0]), [...words, 'USER [comment on src/a.ts, line 3] Rename it.']);
+  assert.deepEqual(calls(), ['--version', 'session list --format json --max-count 1000000', 'export ses_one']);
+  run('next', '--opencode', file);
+  run('done', portion());
+  set({ version: '2.7.0', chats: [second('one', root, [
+    user2('1', '10-01T10:00', 'Use Postgres.'), m2('1b', '10-01T10:00', 'synthetic', { text: 'HIDDEN' }),
+    agent2('2', '10-01T10:01', 'Agreed.', tool2('question', { status: 'completed', ...question }, '10-01T10:03')),
+    m2('3', '10-01T10:04', 'synthetic', { text: 'The following tool was executed by the user' }), agent2('4', '10-01T10:04', '', tool2('bash', { status: 'completed', input: { command: 'git status' } })),
+    agent2('5', '10-01T10:05', '', tool2('bash', { status: 'error', error: { type: 'tool.execution', message: refused } }, '10-01T10:06')),
+    m2('6', '10-01T10:07', 'compaction', {}), m2('8', '10-01T10:09', 'synthetic', { text: note }),
+  ])] });
+  const after = await find({ opencode: file });
+  assert.deepEqual(saidIn(after.chats[0]), saidIn(before.chats[0]));
+  assert.deepEqual(after.chats[0].messages.map(({ id }) => id), before.chats[0].messages.map(({ id }) => id));
+  assert.deepEqual(after.chats[0].left, []);
+}));
+
+test('OpenCode 1.x is asked in the project and in each earlier folder that is still there', () => inProject(async ({ top, root, find }) => {
+  mkdirSync(join(top, 'before'));
+  const { file } = standIn(top, { version: '1.0.0', chats: [first('here', root, [m1('1', '10-02T10:00', 'user', [text1('Here.')])]), first('old', join(top, 'before'), [m1('2', '10-01T10:00', 'user', [text1('Before.')])]),
+    first('tree', join(top, 'trees/app/fix'), [m1('3', '10-01T10:00', 'user', [text1('In a worktree that was removed.')])], { projectID: 'everywhere' })] });
+  const found = await find({ opencode: file });
+  assert.deepEqual([ids(found), [...found.gone.keys()]], [['here'], [join(top, 'trees/app/fix')]]);
+  assert.deepEqual(ids(await find({ opencode: file, from: [join(top, 'before'), join(top, 'trees/app/fix')] })), ['old', 'tree', 'here']);
+}));
+
+test('what was taken back in OpenCode is left out, and the beginning of a fork comes once', () => inProject(async ({ top, root, find }) => {
+  const words = (n) => [user2(`${n}1`, '10-01T10:00', 'Yes.'), user2(`${n}2`, '10-01T10:01', 'Yes.'), agent2(`${n}3`, '10-01T10:02', 'Done.')];
+  // The fork sorts first by its id and is newer; the chat that was forked is the current one.
+  const { file, set } = standIn(top, { version: '2.7.0', chats: [
+    second('a_fork', root, [...words('b'), user2('b4', '10-01T11:00', 'Another way.')], { time: { created: at('10-01T10:59') } }),
+    second('b_empty', root, words('c'), { time: { created: at('10-01T10:58') } }),
+    second('main', root, [...words('a'), user2('a4', '10-01T12:00', 'HIDDEN'), agent2('a5', '10-01T12:01', 'HIDDEN')], { revert: { messageID: 'msg_a4' } }),
+  ] });
+  const found = await find({ opencode: file });
+  assert.deepEqual(found.chats.map((chat) => [chat.id, ...saidIn(chat)]), [['main', 'USER Yes.', 'USER Yes.', 'AGENT Done.'], ['a_fork', 'USER Another way.']]);
+  assert.match(found.opencode.notes.join(), /fork nobody went on with: 1/);
+  const inUse = await find({ opencode: file, opencodeSession: 'ses_main' });
+  assert.deepEqual([ids(inUse), inUse.open], [['a_fork'], 1]);
+  assert.deepEqual(saidIn(inUse.chats[0]), ['USER Another way.']);
+  // 1.x can go back to a part of a message.
+  const chat = (revert) => first('one', root, [m1('1', '10-01T10:00', 'user', [text1('Go.')]), m1('2', '10-01T10:01', 'assistant', [text1('Kept.'), text1('Taken back.')]), m1('3', '10-01T10:02', 'user', [text1('Taken back too.')])], { revert });
+  for (const [revert, left] of [[{ messageID: 'msg_2', partID: 'prt_2_1' }, ['USER Go.', 'AGENT Kept.']], [{ messageID: 'msg_2' }, ['USER Go.']], [{ messageID: 'msg_x' }, ['USER Go.', 'AGENT Kept.\nTaken back.', 'USER Taken back too.']]]) {
+    set({ version: '1.19.6', chats: [chat(revert)] });
+    assert.deepEqual(saidIn((await find({ opencode: file })).chats[0]), left);
+  }
+}));
+
+test('chats of three agents share one order', () => inProject(({ top, root, chat, rollout, run, batch, portion }) => {
+  chat('-p', 'claude', root, user('10-01T08:00', 'first.'));
+  run('next');
+  run('done', portion());
+  const { file } = standIn(top, { version: '2.7.0', chats: [second('open', root, [user2('1', '10-03T08:00', 'third.')])] });
+  chat('-p', 'later', root, user('10-04T08:00', 'fourth.'));
+  rollout('codex', [said('10-02T08:00', 'item-1', 'second.')]);
+  assert.match(run('--opencode', file).stdout, /Codex: 1 chat .* OpenCode: 1 chat /);
+  run('next', '--opencode', file);
+  assert.deepEqual(batch().match(/(first|second|third|fourth)\./g), ['second.', 'third.', 'fourth.']);
+  assert.deepEqual(batch().match(/^agent: .*/gm), ['agent: codex', 'agent: opencode', 'agent: claude']);
+}));
+
+test('what keeps the chats of OpenCode from being read is said', () => inProject(async ({ top, root, env, run, find }) => {
+  // Never used here: its command is not run, since it would make its folders.
+  assert.doesNotMatch(run().stdout, /OpenCode: |OpenCode has/);
+  const { file, set, calls } = standIn(top, { version: '2.7.0', locked: 3, chats: [second('one', root, [user2('1', '10-01T10:00', 'Hello.')]), second('two', root, [user2('2', '10-01T10:01', 'HIDDEN')])] });
+  // A locked database passes, a damaged export does not.
+  set({ cut: 'ses_two' });
+  let found = await find({ opencode: file });
+  assert.deepEqual(ids(found), ['one']);
+  assert.match(found.opencode.warnings.join(), /could not be exported: 1 \(two\)\. The first reason: it was cut off\./);
+  assert.match(run('next', '--opencode', file).stdout, /could not be exported: 1 \(two\)/);
+  // While 2.x moves the chats of 1.x over, its list has only some of them.
+  set({ cut: undefined, locked: 0, moving: [{ status: 'required' }, { status: 'running', progress: {} }, { fail: 'HTTP 503 Service Unavailable' }, { status: 'completed' }] });
+  assert.deepEqual(ids(await find({ opencode: file })), ['one', 'two']);
+  assert.equal(calls().filter((call) => call.includes('migration')).length, 4);
+  // Without an answer nobody knows whether the list is whole.
+  for (const [answer, reason] of [[{ fail: 'HTTP 503 Service Unavailable' }, /HTTP 503/], [{ fail: 'HTTP 503 Service Unavailable (job 404)' }, /job 404/], [{ state: 'new' }, /a form this script does not know/]]) {
+    set({ moving: [{ status: 'running', progress: {} }, answer] });
+    const failed = await find({ opencode: file });
+    assert.deepEqual(ids(failed), []);
+    assert.match(failed.opencode.warnings.join(), reason);
+  }
+  set({ moving: [{ status: 'error', error: 'x' }] });
+  assert.match((await find({ opencode: file })).opencode.warnings.join(), /could not move all the chats of version 1 over/);
+  // A new kind of message is counted, and the rest of the chat is read.
+  set({ moving: [], chats: [second('new', root, [user2('1', '10-01T10:00', 'Hello.'), m2('2', '10-01T10:01', 'hologram', {}), m2('3', '10-01T10:02', 'assistant', { content: [{ type: 'text', text: 'Seen.' }, { type: 'hologram' }] })]), second('odd', root, [m2('4', '10-01T10:00', 'hologram', {})])] });
+  found = await find({ opencode: file });
+  assert.deepEqual([saidIn(found.chats[0]), found.chats[0].skipped], [['USER Hello.', 'AGENT Seen.'], 2]);
+  assert.ok(found.chats[0].messages[1].id.endsWith('?'));
+  assert.match(run('--opencode', file).stdout, /Not understood: 3 lines in 2 chats \(new, odd\)/);
+  // A command that does not start is said at once.
+  const started = Date.now();
+  assert.match(run('--opencode', join(top, 'nothing')).stdout, /could not be run/);
+  assert.ok(Date.now() - started < 30000);
+  set({ chats: { length: 0 } });
+  assert.match((await find({ opencode: file })).opencode.warnings.join(), /the list of its chats could not be read/);
+}));
+
+test('the opencode command is found in PATH, in the folders of its installers and in the desktop app', () => {
+  const top = realpathSync(mkdtempSync(join(tmpdir(), 'kit-opencode-')));
+  try {
+    const put = (...paths) => paths.map((path) => {
+      const file = join(top, path);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '');
+      chmodSync(file, 0o755);
+      return file;
+    });
+    const own = (platform, env) => commands({ platform, home: join(top, 'home'), env }).filter((file) => file.startsWith(top));
+    const [inPath, installed, app] = put('bin/opencode', 'home/.opencode/bin/opencode', 'home/Library/Application Support/ai.opencode.desktop/cli/2.5.1-arm64/opencode-cli');
+    assert.deepEqual(own('darwin', { PATH: join(top, 'bin') }), [inPath, installed, app]);
+    assert.deepEqual(own('linux', { PATH: 'bin' }), [installed]);
+    // npm on Windows writes opencode.cmd, which only a shell runs, and the program is next to it.
+    const [, npm, windowsApp] = put('npm/opencode.cmd', 'npm/node_modules/@opencode/cli/bin/opencode.exe', 'roaming/ai.opencode.desktop/cli/2.6.0-x64/opencode-cli.exe');
+    assert.deepEqual(own('win32', { Path: join(top, 'npm'), APPDATA: join(top, 'roaming') }), [npm, windowsApp]);
+  } finally {
+    rmSync(top, { recursive: true, force: true });
+  }
+});
+
+test('of a chat that was in another project only what was said in this one is read', () => inProject(async ({ top, root, run, find, batch }) => {
+  const other = join(top, 'other');
+  const moved = (id, moment, from, to) => m2(id, moment, 'location-switched', { location: { directory: to }, ...(from ? { previous: { location: { directory: from } } } : {}) });
+  const { file, set } = standIn(top, { version: '2.7.0', chats: [
+    second('came', root, [user2('1', '10-01T10:00', 'HIDDEN'), agent2('2', '10-01T10:01', 'HIDDEN'), moved('3', '10-01T10:02', other, join(root, 'src')), user2('4', '10-01T10:03', 'Here.'),
+      moved('5', '10-01T10:04', join(root, 'src'), other), m2('6', '10-01T10:05', 'hologram', {}), user2('7', '10-01T10:06', 'HIDDEN'), moved('8', '10-01T10:07', other, root), user2('9', '10-01T10:08', 'Back.')], { title: 'HIDDEN' }),
+    // Between folders of the project nothing changes, also when that was taken back.
+    second('stayed', root, [user2('10', '10-02T10:00', 'One.'), moved('11', '10-02T10:01', join(root, 'src'), root), user2('12', '10-02T10:02', 'HIDDEN')], { revert: { messageID: 'msg_12' } }),
+    second('unsaid', root, [user2('13', '10-03T10:00', 'HIDDEN'), moved('14', '10-03T10:01', undefined, root)]),
+  ] });
+  let found = await find({ opencode: file });
+  assert.deepEqual(found.chats.map((chat) => [chat.title, chat.skipped, ...saidIn(chat)]), [['', 0, 'USER Here.', 'USER Back.'], ['Title stayed', 0, 'USER One.']]);
+  assert.match(found.opencode.notes.join(), /in another folder for a time: 2\./);
+  assert.doesNotMatch(found.opencode.notes.join(), /without a conversation/);
+  run('next', '--opencode', file);
+  assert.doesNotMatch(batch(), /HIDDEN/);
+  assert.match(batch(), /=== CHAT came: no title/);
+  // The title and a fork come from the other project too, also when no word shows it: the chat was moved before anything was said, or the fork goes
+  // back to a point before the move, whether its parent is still in this project or not.
+  const words = [user2('20', '10-04T10:00', 'HIDDEN'), user2('21', '10-04T10:01', 'HIDDEN')];
+  const fork = second('fork', root, [{ ...words[0], id: 'msg_f0' }, user2('22', '10-04T11:00', 'In the fork.')], { title: 'HIDDEN', time: { created: at('10-04T10:59') }, fork: { sessionID: 'ses_parent' } });
+  for (const back of [[], [moved('24', '10-04T10:03', root, other)]]) {
+    set({ chats: [
+      second('empty', root, [moved('19', '10-03T09:00', other, root), user2('18', '10-03T10:00', 'Here.')], { title: 'HIDDEN' }),
+      second('parent', back.length ? other : root, [...words, moved('23', '10-04T10:02', other, root), ...back], { title: 'HIDDEN' }), fork,
+      second('again', root, [{ ...words[0], id: 'msg_g0' }, user2('25', '10-04T12:00', 'In a fork of it.')], { title: 'HIDDEN', time: { created: at('10-04T11:59') }, fork: { sessionID: 'ses_fork' } }),
+    ] });
+    found = await find({ opencode: file });
+    assert.deepEqual(found.chats.map((chat) => [chat.id, chat.title, ...saidIn(chat)]), [['empty', '', 'USER Here.'], ['fork', '', 'USER In the fork.'], ['again', '', 'USER In a fork of it.']]);
+    assert.deepEqual(found.opencode.warnings, []);
+  }
+  // Of a parent that was deleted nobody knows where it was: the words are taken, the title is not.
+  set({ chats: [second('orphan', root, [user2('26', '10-04T10:00', 'Kept.')], { title: 'HIDDEN', fork: { sessionID: 'ses_deleted' } }), second('first', root, [user2('27', '10-05T10:00', 'Mine.')]), second('child', root, [user2('28', '10-06T10:00', 'Mine too.')], { fork: { sessionID: 'ses_first' } })] });
+  assert.deepEqual((await find({ opencode: file })).chats.map((chat) => [chat.title, ...saidIn(chat)]), [['', 'USER Kept.'], ['Title first', 'USER Mine.'], ['Title child', 'USER Mine too.']]);
+  // 1.x names the folder with each answer.
+  const answer1 = (id, moment, text, parent, cwd) => m1(id, moment, 'assistant', [text1(text)], { parentID: `msg_${parent}`, path: { cwd, root: cwd } });
+  set({ version: '1.19.6', chats: [first('came', root, [m1('1', '10-01T10:00', 'user', [text1('HIDDEN')]), answer1('2', '10-01T10:01', 'HIDDEN', '1', other), m1('3', '10-01T10:02', 'user', [text1('Here.')]), answer1('4', '10-01T10:03', 'Yes.', '3', root), m1('5', '10-01T10:04', 'user', [text1('And?')])])] });
+  found = await find({ opencode: file });
+  assert.deepEqual(found.chats.map((chat) => [chat.title, ...saidIn(chat)]), [['', 'USER Here.', 'AGENT Yes.', 'USER And?']]);
+}));
+
+test('a comment next to other words comes once over the move to 2.x, and nothing of the program is taken for the words of the person', () => inProject(async ({ top, root, run, find, portion }) => {
+  const comment1 = (path, comment, lines) => text1(`The user made the following comment regarding ${lines ? `lines ${lines[0]} through ${lines[1]}` : 'this file'} of ${path}: ${comment}`, { synthetic: true, metadata: { opencodeComment: { path, comment, ...(lines ? { selection: { startLine: lines[1], endLine: lines[0] } } : {}) } } });
+  const read = 'Called the Read tool with the following input: {}\n\n1: HIDDEN';
+  const { file, set } = standIn(top, { version: '1.19.6', chats: [first('one', root, [
+    m1('1', '10-01T10:00', 'user', [text1('Look at @b.ts'), { type: 'file', mime: 'text/plain', filename: 'b.ts', source: { text: { value: '@b.ts' } } }, comment1('src/a.ts', 'Rename it.', [3, 5]), { type: 'file', mime: 'text/plain', filename: 'a.ts' }, text1(read, { synthetic: true }), comment1('c.ts', 'Drop it.')]),
+  ])] });
+  const words = ['USER [a file, not shown here]\nLook at @b.ts', 'USER [comment on src/a.ts, lines 3-5] Rename it.\n[comment on c.ts] Drop it.'];
+  const before = await find({ opencode: file });
+  assert.deepEqual(saidIn(before.chats[0]), words);
+  run('next', '--opencode', file);
+  assert.match(run('done', portion()).stdout, /, 2 messages\./);
+  const note = 'The user made the following comment regarding ';
+  const taken = (text) => [second('one', root, [
+    user2('1', '10-01T10:00', 'Look at @b.ts\n\n[Attachment unavailable after migration: b.ts (text/plain)]\n\n[Attachment unavailable after migration: a.ts (text/plain)]'), m2('new', '10-01T10:00', 'synthetic', { text }),
+  ])];
+  set({ version: '2.7.0', chats: taken(`${note}lines 3 through 5 of src/a.ts: Rename it.\n\n${read}\n\n${note}this file of c.ts: Drop it.`) });
+  const after = await find({ opencode: file });
+  assert.deepEqual(saidIn(after.chats[0]), words);
+  assert.deepEqual(after.chats[0].messages.map(({ id }) => id), before.chats[0].messages.map(({ id }) => id));
+  assert.match(run('next', '--opencode', file).stdout, /Nothing left to record\./);
+  // Where a comment ends is not known when something else than the usual follows.
+  set({ chats: taken(`${note}this file of c.ts: Drop it.\n\nHIDDEN`) });
+  assert.deepEqual(saidIn((await find({ opencode: file })).chats[0])[1], 'USER [comment on c.ts] Drop it. … cut');
+}));
+
+test('an answer that goes on comes again when it is whole, and a chat at work is left for later', () => inProject(async ({ top, root, run, find, batch, portion }) => {
+  const running = { type: 'tool', tool: 'bash', state: { status: 'running', input: {}, time: { start: at('10-01T10:01') } } };
+  const half = (parts, more) => [first('one', root, [m1('1', '10-01T10:00', 'user', [text1('Go.')]), m1('2', '10-01T10:01', 'assistant', parts, more)])];
+  const { file, set } = standIn(top, { version: '1.19.6', chats: half([text1('First half.'), running], { time: { created: at('10-01T10:01') } }) });
+  run('next', '--opencode', file);
+  assert.match(batch(), /First half\./);
+  assert.doesNotMatch(run('--opencode', file).stdout, /Not understood/);
+  run('done', portion());
+  // Unchanged, as after a crash, it has nothing new.
+  assert.match(run('next', '--opencode', file).stdout, /Nothing left/);
+  set({ chats: half([text1('First half.'), { ...running, state: { ...running.state, status: 'completed' } }, text1('Second half.')]) });
+  run('next', '--opencode', file);
+  assert.match(batch(), /First half\.\n  Second half\./);
+  run('done', portion());
+  assert.match(run('next', '--opencode', file).stdout, /Nothing left/);
+  // The same when a part of it is taken back and restored, and taking it back once more says nothing new.
+  const parts = [m1('1', '10-01T10:00', 'user', [text1('Go.')]), m1('2', '10-01T10:01', 'assistant', [text1('Kept.'), text1('Restored.')])];
+  const undone = (revert) => set({ chats: [first('undone', root, parts, { revert })] });
+  undone({ messageID: 'msg_2', partID: 'prt_2_1' });
+  run('next', '--opencode', file);
+  assert.match(batch(), /AGENT .*\n  Kept\.\n$/);
+  run('done', portion());
+  undone(undefined);
+  run('next', '--opencode', file);
+  assert.match(batch(), /AGENT .*\n  Kept\.\n  Restored\.\n$/);
+  run('done', portion());
+  undone({ messageID: 'msg_2', partID: 'prt_2_1' });
+  assert.match(run('next', '--opencode', file).stdout, /Nothing left/);
+  // Nor when the part itself was never recorded, only the whole.
+  rmSync(join(root, WORK), { recursive: true });
+  undone(undefined);
+  run('next', '--opencode', file);
+  run('done', portion());
+  undone({ messageID: 'msg_2', partID: 'prt_2_1' });
+  assert.match(run('next', '--opencode', file).stdout, /Nothing left/);
+  // The last words are old, but a tool, an answer or a turn has just ended.
+  const old = user2('1', '12-27T11:00', 'Go.');
+  for (const last of [agent2('2', '12-27T11:01', 'Working.', tool2('shell', { status: 'completed' }, '12-27T11:58')), { ...agent2('2', '12-27T11:01', 'Working.'), time: { created: at('12-27T11:01'), completed: at('12-27T11:58') } }, m2('2', '12-27T11:58', 'idle', {})]) {
+    set({ version: '2.7.0', chats: [second('two', root, [old, last])] });
+    const found = await find({ opencode: file });
+    assert.deepEqual([ids(found), found.open], [[], 1]);
+  }
+}));
+
+test('a fork does not bring back what was recorded from a parent that is gone or cannot be read', () => inProject(({ top, root, run, batch, portion }) => {
+  const words = (n) => [user2(`${n}1`, '10-01T10:00', 'Yes.'), agent2(`${n}2`, '10-01T10:01', 'Which?', tool2('question', { status: 'completed', input: { questions: [{ question: 'Which?' }] }, metadata: { answers: [['A']] } }))];
+  const parent = second('main', root, words('a'));
+  const fork = second('fork', root, [...words('b'), user2('b3', '10-01T11:00', 'Another way.')], { time: { created: at('10-01T10:59') }, fork: { sessionID: 'ses_main', boundary: { type: 'through', messageID: 'msg_a2' } } });
+  const { file, set } = standIn(top, { version: '2.7.0', chats: [parent] });
+  const next = () => run('next', '--opencode', file).stdout;
+  next();
+  assert.match(run('done', portion()).stdout, /, 3 messages\./);
+  // While its parent cannot be read a fork waits, and nothing of the parent comes a second time.
+  for (const state of [{ cut: 'ses_main' }, { cut: undefined, broken: 'ses_main' }]) {
+    set({ chats: [parent, fork], ...state });
+    assert.match(next(), /^Nothing left to record from the messages read\.\n.*could not be exported: 1 \(main\).*\n.*forks left for later: 1 \(fork\)/);
+  }
+  // Of a deleted one the copies stand before what is new, to make sense of it, and are not handed over again.
+  set({ chats: [fork], broken: undefined });
+  next();
+  assert.deepEqual(batch().match(/^(USER|AGENT) .*\n  .*/gm).map((line) => line.split('\n')[1]), ['  Another way.']);
+  run('done', portion());
+  // The other way round: what was recorded from the fork does not come again with its parent.
+  rmSync(join(root, WORK), { recursive: true });
+  set({ chats: [fork], cut: undefined });
+  next();
+  run('done', portion());
+  set({ chats: [parent, fork] });
+  assert.match(next(), /Nothing left to record\./);
+}));
+
+test('chats are handed over only for the agents the person agreed to, also when they turn up after the overview', () => inProject(({ top, root, chat, rollout, run, ask, batch, portion }) => {
+  const work = join(root, WORK);
+  chat('-p', 'claude', root, user('10-01T08:00', 'first.'));
+  assert.match(ask().stdout, /The person was not asked about all of them yet\. Once they agree: next --agents claude,/);
+  // Nothing is written, neither text nor a mark that would pass for a yes.
+  const refused = ask('next');
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /nothing was handed over: .* chats of Claude Code\. Once they agree: next --agents claude,/);
+  assert.equal(existsSync(work), false);
+  ask('next', '--agents', 'claude');
+  run('done', portion());
+  // A chat in use at the time of the overview is counted there without its agent, and can be over by the time of the next command.
+  const { file, set } = standIn(top, { version: '2.7.0', chats: [second('open', root, [m2('1', '10-02T08:00', 'user', { text: 'second.' })])] });
+  const now = (ago) => set({ chats: [second('open', root, [{ ...user2('1', '10-02T08:00', 'second.'), time: { created: Date.now() - ago } }])] });
+  now(9 * 60 * 1000);
+  const overview = ask('--opencode', file).stdout;
+  assert.match(overview, /OpenCode: 0 chats /);
+  assert.doesNotMatch(overview, /was not asked/);
+  now(11 * 60 * 1000);
+  assert.match(ask('next', '--opencode', file).stderr, /chats of OpenCode\. Once they agree: next --agents claude,opencode,/);
+  assert.deepEqual(readdirSync(work).filter((name) => /\.md$|waiting|opencode/.test(name)), []);
+  assert.match(ask('--opencode', file).stdout, /First run with OpenCode: /);
+  // What the script suggests keeps to the agents of the run: one that was left out does not come back with it.
+  assert.match(ask('--opencode', file, '--agents', 'opencode').stdout, /Claude Code: left out\..*\n.*\n.* next --agents opencode,/);
+  // The same for Codex. An agent left out of the list is not read at all, and the ones agreed to are remembered.
+  rollout('codex', [said('10-03T08:00', 'item-1', 'third.')]);
+  assert.match(ask('next', '--opencode', file).stderr, /chats of Codex and OpenCode\./);
+  set({});
+  ask('next', '--opencode', file, '--agents', 'claude, codex');
+  assert.deepEqual(batch().match(/(first|second|third)\./g), ['third.']);
+  assert.equal(existsSync(join(top, 'opencode-cli/calls')), false);
+  assert.match(ask('--opencode', file, '--agents', 'claude,codex').stdout, /Codex: 1 chat .* OpenCode: left out\./);
+  run('done', portion());
+  assert.equal(ask('next', '--agents', 'claude,codex').stdout.trim(), 'Nothing left to record.');
+  assert.equal(ask('next').stdout.trim(), 'Nothing left to record.');
+  for (const list of ['cursor', ',', 'toString']) assert.match(ask('next', '--agents', list).stderr, /--agents needs a list of claude, codex, opencode/);
+}));
+
+test('two messages of one chat that say the same at the same moment are two, also when a portion ends between them', () => inProject(({ top, root, run, batch, portion }) => {
+  const twice = `Again. ${'a'.repeat(900)}`;
+  const words = (n) => [user2(`${n}1`, '10-01T10:00', twice), user2(`${n}2`, '10-01T10:00', twice)];
+  const { file, set } = standIn(top, { version: '2.7.0', chats: [second('one', root, words('a'))] });
+  for (let count = 0; count < 2; count += 1) {
+    run('next', '--opencode', file, '--budget', '1000');
+    assert.equal(batch().match(/Again\./g).length, 1);
+    run('done', portion());
+  }
+  // Both are known in a fork.
+  set({ chats: [second('fork', root, words('b'))] });
+  assert.match(run('next', '--opencode', file).stdout, /Nothing left/);
+}));
+
+test('a fork hands over what it copied only as far as its parent shows that it was said here', () => inProject(async ({ top, root, find }) => {
+  const other = join(top, 'other');
+  const moved = (id, moment, from, to) => m2(id, moment, 'location-switched', { location: { directory: to }, previous: { location: { directory: from } } });
+  // Said elsewhere, then moved here, then said here; the fork goes back to the point before the move.
+  const old = (n) => [user2(`${n}1`, '10-01T10:00', 'HIDDEN one.'), user2(`${n}2`, '10-01T10:01', 'HIDDEN two.')];
+  const parent = (messages, more) => second('parent', root, messages, { title: 'HIDDEN', ...more });
+  const whole = [...old('a'), moved('a3', '10-01T10:02', other, root), user2('a4', '10-01T10:03', 'Here.')];
+  const child = (name, from, n, more) => second(name, root, [...old(n), user2(`${n}9`, '10-02T10:00', `Own of ${name}.`)], { title: 'HIDDEN', time: { created: at('10-01T12:00') }, fork: { sessionID: `ses_${from}` }, ...more });
+  const chats = (first) => [first, child('fork', 'parent', 'b'), child('grandchild', 'fork', 'c', { time: { created: at('10-01T13:00') } })];
+  const { file, set } = standIn(top, { version: '2.7.0', chats: chats(parent(whole)) });
+  const told = async () => {
+    const found = await find({ opencode: file });
+    assert.ok(found.chats.every((chat) => chat.title === '' && !saidIn(chat).join().includes('HIDDEN')));
+    return [found.chats.flatMap(saidIn), found.opencode.warnings.join('\n')];
+  };
+  const own = ['USER Own of fork.', 'USER Own of grandchild.'];
+  assert.deepEqual(await told(), [['USER Here.', ...own], '']);
+  // The parent has all of it taken back, and may later have lost the older words.
+  set({ chats: chats(parent(whole, { revert: { messageID: 'msg_a1' } })) });
+  assert.deepEqual(await told(), [own, '']);
+  set({ chats: chats(parent(whole.slice(1))) });
+  assert.deepEqual(await told(), [['USER Here.', ...own], '']);
+  // What was said here stays in a fork made after the move, though the parent has taken it back since.
+  const after = second('after', root, [...old('f'), moved('f3', '10-01T10:02', other, root), user2('f4', '10-01T10:03', 'Here.')], { title: 'HIDDEN', time: { created: at('10-01T12:00') }, fork: { sessionID: 'ses_parent' } });
+  set({ chats: [parent(whole, { revert: { messageID: 'msg_a4' } }), after] });
+  assert.deepEqual(await told(), [['USER Here.'], '']);
+  // It cannot be read, here or in the other project: every fork down the line waits, and the reason is said.
+  for (const directory of [root, other]) {
+    for (const [state, reason] of [[{ broken: 'ses_parent', cut: undefined }, /HTTP 503/], [{ broken: undefined, cut: 'ses_parent' }, /it was cut off/]]) {
+      set({ chats: chats(parent(whole, { location: { directory } })), ...state });
+      const [said, warnings] = await told();
+      assert.deepEqual(said, []);
+      assert.match(warnings, /forks left for later: 2 \(fork, grandchi\)\./);
+      assert.match(warnings, reason);
+    }
+  }
+  // A parent that was always here vouches for all of it, also for what it no longer has.
+  set({ cut: undefined, chats: [second('home', root, [user2('d1', '10-01T10:00', 'First.')]), second('branch', root, [user2('e1', '10-01T10:00', 'First.'), user2('e2', '10-01T10:01', 'Undone there.'), user2('e3', '10-02T10:00', 'Own.')], { time: { created: at('10-01T12:00') }, fork: { sessionID: 'ses_home' } })] });
+  const found = await find({ opencode: file });
+  assert.deepEqual(found.chats.map((chat) => [chat.title, ...saidIn(chat)]), [['Title home', 'USER First.'], ['Title branch', 'USER Undone there.', 'USER Own.']]);
 }));
