@@ -5,7 +5,7 @@ import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } fr
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
-import { mask, PASTED } from './chat-text.mjs';
+import { mask, PASTED, pictures as shown } from './chat-text.mjs';
 
 const CHUNK = 256 * 1024;
 
@@ -89,7 +89,7 @@ function messagesOf(entry) {
   if ((entry.origin && entry.origin.kind !== 'human') || /^\s*Another Claude session sent a message/.test(text)) return [];
   // A picture is not handed over, but the words next to it may be about it.
   const pictures = blocks.filter((block) => block?.type === 'image').length;
-  const own = [pictures ? `[${pictures === 1 ? 'a picture' : `${pictures} pictures`}, not shown here]` : '', personText(text)].filter(Boolean).join('\n');
+  const own = [pictures ? shown(pictures) : '', personText(text)].filter(Boolean).join('\n');
   return own ? [{ who: 'USER', text: own }] : [];
 }
 

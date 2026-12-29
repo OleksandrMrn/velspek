@@ -15,4 +15,11 @@ const SECRETS = [
 ];
 const mask = (text) => SECRETS.reduce((left, pattern) => left.replace(pattern, '[secret removed]'), text);
 
-export { mask, PASTED };
+// The two speakers, and what of a person's words needs a mark.
+const person = (text) => ({ who: 'USER', text });
+const agent = (text) => ({ who: 'AGENT', text });
+const answer = (question, reply) => person(`[answer to the agent's question "${question}"] ${reply}`);
+const pasted = (text) => `[pasted, not the person's own words: ${text.slice(0, PASTED)}${text.length > PASTED ? ' … cut' : ''}]`;
+const pictures = (count) => `[${count === 1 ? 'a picture' : `${count} pictures`}, not shown here]`;
+
+export { agent, answer, mask, pasted, PASTED, person, pictures };
